@@ -1,0 +1,178 @@
+# dbx
+
+把 Go 结构体映射到数据库表，并在 `database/sql` 之上为它们构建 CRUD 语句的轻量库。
+
+- **零依赖**：仅使用标准库，无 CGO
+- **兼容 Go 1.16**：无泛型、无 `any`，可嵌入老项目
+- **不持有连接句柄**：`Model` 只存元数据，同一模型可作用于 `*sql.DB`、`*sql.Conn`、`*sql.Tx`
+- **多数据库注册表**：按名配置、惰性打开、进程级共享
+- **读写分离**：一个句柄自动把读路由到副本、写钉到主库
+
+> 包名 `dbx` 取自 `database/sql` 的 `db` 缩写，避开被 jmoiron/sqlx 垄断的 `sqlx` 命名空间。
+
+## 安装
+
+```go
+import "github.com/go-comm/dbx"
+```
+
+`go.mod` 中（库尚未发布 tag，`v0.0.0` 为占位）：
+
+```
+require github.com/go-comm/dbx v0.0.0
+```
+
+## 快速开始
+
+```go
+type User struct {
+    ID       string
+    Username string
+    Password string
+}
+
+func (u User) PrimaryKey() string { return "id" }
+func (u User) TableName() string  { return "t_user" }
+
+var UserModel = dbx.MustModel(new(User))
+```
+
+不实现 `Modeler` 也能用：表名退化为结构体名的蛇形命名，主键取 `db:"...,primary"` 标签或名为 `ID` 的字段。
+
+### 查询
+
+```go
+var u User
+u.ID = "42"
+
+// 主键查询：condition 传 "" 即用 dest 里已有的主键值
+err := dbx.GetContext(ctx, db, UserModel, &u, "", "")
+
+// 带条件查询
+err = UserModel.GetContext(ctx, db, &u, "", "username=?", "bob")
+
+// 列表：可向 condition 追加 ORDER BY / LIMIT
+var users []User
+err = UserModel.ListContext(ctx, db, &users, "", "status=1 ORDER BY id DESC LIMIT 20")
+```
+
+读入目标不必是模型类型——任何返回列有对应字段的结构体都能接，宽模型配窄视图结构体即可。
+
+### 写入
+
+```go
+// 单条或多条，多条合成一条多行 INSERT
+res, err := UserModel.InsertContext(ctx, db, u1, u2)
+id, _ := res.LastInsertId()
+
+// 用辅助函数把两步合成一步，结果在出错时不被使用
+id, err := dbx.LastInsertId(UserModel.InsertContext(ctx, db, u))
+
+// upsert：冲突时更新可写列
+res, err := UserModel.UpsertContext(ctx, db, dbx.UpsertOpts{}, u)
+
+// 忽略已存在主键（方言自动适配）
+res, err := UserModel.InsertIgnoreContext(ctx, db, u)
+
+// 删除：空 condition 被拒绝，防止误清表
+_, err = UserModel.DeleteContext(ctx, db, "status=?", "old")
+_, err = UserModel.DeleteByPK(ctx, db, u)
+```
+
+### 事务
+
+```go
+err := dbx.Transact(ctx, db, func(tx *sql.Tx) error {
+    if _, err := UserModel.InsertContext(ctx, tx, u); err != nil {
+        return err
+    }
+    _, err := OrderModel.InsertContext(ctx, tx, o)
+    return err
+})
+// 回调返回 nil 即提交，返回 error 或 panic 即回滚
+```
+
+`*sql.Tx` 满足 `DB` 接口，所有模型调用原样接受。`Transact` 拒绝以 `*sql.Tx` 作为数据库参数，嵌套事务在编译期即报错。
+
+### 方言
+
+```go
+func init() {
+    dbx.SetDialect(dbx.DialectPostgres) // 必须在任何 Model 构建之前
+}
+```
+
+内置三种方言，分别决定引号风格与占位符：
+
+| 方言 | Kind | 引号 | 占位符 |
+|------|------|------|--------|
+| `DialectMySQL` | `KindMySQL` | 反引号 | `?` |
+| `DialectPostgres` | `KindPostgres` | 双引号 | `$1` |
+| `DialectSQLite` | `KindSQLite` | 反引号 | `?` |
+
+自定义方言是一个普通结构体值，无需注册：
+
+```go
+dbx.SetDialect(dbx.DialectConfig{Kind: dbx.KindPostgres, Left: '[', Right: ']'})
+```
+
+未调用 `SetDialect` 时默认按 `KindMySQL` 处理语句分支、`?` 占位符、无标识符引号。编号方言下，用户传入 condition 中的 `?` 会从已发出列数之后自动重编号，引号字面量内的 `?` 不受影响。
+
+### 多数据库注册表
+
+`Configure / Use / Drop / List` 四个函数按名管理多个数据库。`Configure` 只存连接参数，首次 `Use` 才打开连接——程序启动时声明所有可能用到的库，只为实际用到的付连接代价。
+
+```go
+dbx.Configure("main", dbx.DBConfig{
+    Driver:   "mysql",
+    Host:     "10.0.0.5",
+    Port:     3307,
+    Username: "app",
+    Password: "s3cret",
+    DBName:   "orders",
+    Params:   map[string]string{"charset": "utf8mb4", "parseTime": "true"},
+})
+
+db, err := dbx.Use("main")
+err = UserModel.GetContext(ctx, db, &u, "", "username=?", "bob")
+```
+
+`DBConfig` 每个字段都带 JSON/TOML/YAML 标签，可直接从配置文件读入。显式 `DSN` 优先于地址字段拼装的 DSN；驱动包不认识的需手填 `DSN`。两个连接生命周期字段（`ConnMaxLifetime`、`ConnMaxIdleTime`）是整秒 `int64`，配置文件写裸整数即可，库内部转 `time.Duration`。
+
+`Open` 字段用于必须 bespoke 打开方式的场景：签名与 `sql.Open` 逐字一致，库把已解析的 driver 与 DSN 交给你，返回的句柄仍走池字段配置。`Open` 拥有从调用到返回句柄的全部职责（含 ping 校验），无需额外钩子。
+
+需要"自己开一个库、不进注册表"的场景用 `dbx.Open(cfg)`——句柄归调用方。
+
+### 读写分离
+
+```go
+db := dbx.ReadWrite(writeDB, read1, read2, read3)
+```
+
+`ReadWriteDB` 把读路由到副本池（轮询），写与事务钉到主库。路由按操作而非解析 SQL：`QueryContext`/`QueryRowContext` 走读库，`ExecContext`/`BeginTx` 走写库。需要纠正路由的语句（如 `SELECT ... FOR UPDATE`、必须看到刚写的读）用 `db.WriteDB()` 显式打主库：
+
+```go
+err := dbx.QueryRowContext(ctx, db.WriteDB(), &u,
+    "SELECT id FROM t_user WHERE id=? FOR UPDATE", 42)
+```
+
+只传一个写库时退化为普通单库句柄。事务在写库上开启，因此能读到自己的写并提交——这是它能安全交给 `Transact` 的原因。
+
+### 其他能力
+
+- **IN 子句**：`dbx.In("id in (?) and status=?", ids, "active")` 把 slice 展开为占位符，空 slice 退化为 `NULL`
+- **裸 SQL**：`dbx.QueryRowContext`/`QueryContext`/`ExecContext` 无需 Model 即可运行并扫描
+- **日志**：`dbx.SetLogger` 安装回调，收 SQL、参数、耗时、错误；`dbx.StdLogger(w)` 一行接入标准库 log
+- **Join**：自建 SQL 后把 `*sql.Rows` 交给 `dbx.ScanRows`/`ScanRow`，目标结构体只需有查询返回的列
+
+## 设计约束
+
+- 纯标准库，无 CGO，兼容 Go 1.16
+- `Model` 不持有连接句柄，包级模型并发安全
+- 数据库始终显式传入每个查询函数，注册表只负责把名字解析成句柄
+- 写入必须精确匹配模型：模型期望而值无法供给的列会被静默丢弃或零值覆盖，故 INSERT/UPDATE 不接受与模型类型不同的目标
+
+## 已知限制
+
+- Postgres 的 `INSERT ... RETURNING` 与 MySQL 的 `CALL` 走 `QueryContext` 会被路由到只读副本，需用 `WriteDB()` 显式打主库
+- 方言为全局设置，多库并存时 `SetDialect` 仍生效于全部模型

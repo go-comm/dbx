@@ -1,0 +1,73 @@
+package dbx
+
+import "sync"
+
+// DialectKind identifies which SQL dialect a model should target. It drives
+// the statement-shape branches (insert-ignore spelling, upsert clause) that
+// cannot be expressed as data; quoting and placeholder style live in
+// DialectConfig.
+type DialectKind int
+
+const (
+	// KindMySQL (5.5+) is the default statement-shape behaviour.
+	KindMySQL DialectKind = iota
+	// KindPostgres targets PostgreSQL.
+	KindPostgres
+	// KindSQLite targets SQLite.
+	KindSQLite
+)
+
+// DialectConfig bundles everything a model needs to build statements for one
+// database flavour: which SQL dialect to branch on, the identifier quoting
+// characters, and the placeholder form.
+//
+// The zero value DialectConfig{} means no quoting, ? placeholders and
+// KindMySQL behaviour — the same as the package's pre-SetDialect default.
+//
+// A Model copies the active config at construction time, so SetDialect must be
+// called before any MustModel/NewModel (typically from init()); changing it
+// afterwards does not retroactively update already-built models.
+type DialectConfig struct {
+	Kind     DialectKind
+	Left     byte // left quote, 0 disables quoting
+	Right    byte // right quote
+	Numbered bool // true -> $1,$2 ; false -> ?,?
+}
+
+// The three built-in dialects.
+var (
+	DialectMySQL    = DialectConfig{Kind: KindMySQL, Left: '`', Right: '`'}
+	DialectPostgres = DialectConfig{Kind: KindPostgres, Left: '"', Right: '"', Numbered: true}
+	DialectSQLite   = DialectConfig{Kind: KindSQLite, Left: '`', Right: '`'}
+)
+
+// current is the package-wide active dialect. It is a copy so a caller can
+// hand a DialectConfig value (built-in or custom) to SetDialect without the
+// package retaining a reference to a mutable var.
+var (
+	dialectMu sync.RWMutex
+	current   = DialectConfig{} // zero value == no quoting, ? placeholders, MySQL behaviour
+)
+
+// applyDialect copies the active dialect into a model.
+func applyDialect(m *Model) {
+	dialectMu.RLock()
+	defer dialectMu.RUnlock()
+	m.dialect = current
+}
+
+// SetDialect sets the dialect (quoting style, placeholder form and SQL
+// behaviour) that subsequently built models use. It MUST be invoked before any
+// MustModel/NewModel.
+//
+//	SetDialect(dbx.DialectPostgres)
+//
+// A custom dialect is a DialectConfig value, so a future flavour can be
+// described without touching the package:
+//
+//	SetDialect(dbx.DialectConfig{Kind: dbx.KindPostgres, Left: '[', Right: ']'})
+func SetDialect(d DialectConfig) {
+	dialectMu.Lock()
+	current = d
+	dialectMu.Unlock()
+}

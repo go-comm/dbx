@@ -1,0 +1,267 @@
+package dbx
+
+import (
+	"strconv"
+	"strings"
+)
+
+// ph generates placeholder tokens. In numbered mode ($1, $2, …) it keeps a
+// counter so a whole statement is numbered consistently, including the
+// placeholders inside a user-supplied condition.
+type ph struct {
+	numbered bool
+	n        int
+}
+
+// next returns the next placeholder token.
+func (p *ph) next() string {
+	p.n++
+	if p.numbered {
+		return "$" + strconv.Itoa(p.n)
+	}
+	return "?"
+}
+
+// normalizeCond trims a condition and drops a leading WHERE keyword, so both
+// "id=?" and "where id=?" are accepted.
+func normalizeCond(cond string) string {
+	c := strings.TrimSpace(cond)
+	if c == "" {
+		return ""
+	}
+	if len(c) >= 5 && strings.EqualFold(c[:5], "where") {
+		rest := strings.TrimSpace(c[5:])
+		// Only strip when the keyword stands alone ("where id=?", "where  id=?").
+		if rest != "" && !strings.ContainsAny(rest[:1], "=<>!") {
+			return rest
+		}
+	}
+	return c
+}
+
+// renderCond rewrites the "?" placeholders of a condition into the model's
+// placeholder style. Text inside single quotes, double quotes and backticks
+// is left untouched, so a literal question mark in a string is not mistaken
+// for a placeholder.
+//
+// In numbered mode the counter continues from the placeholders already
+// emitted, which keeps $1,$2,… monotonic across the whole statement.
+func (m *Model) renderCond(p *ph, cond string) string {
+	if !m.dialect.Numbered {
+		return cond
+	}
+	var b strings.Builder
+	b.Grow(len(cond) + 8)
+	var quote byte
+	for i := 0; i < len(cond); i++ {
+		c := cond[i]
+		switch {
+		case quote != 0:
+			b.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+			b.WriteByte(c)
+		case c == '?':
+			b.WriteString(p.next())
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// whereClause renders the WHERE keyword plus the condition. An empty
+// condition yields an empty string.
+func whereClause(cond string) string {
+	c := normalizeCond(cond)
+	if c == "" {
+		return ""
+	}
+	return " WHERE " + c
+}
+
+// selectQuery builds "SELECT <cols> FROM <table> [WHERE …]".
+//
+// selectClause overrides the column list when it is not empty; the special
+// value "*" is passed through unchanged. Otherwise every mapped column of
+// the model is selected.
+//
+// The condition is inserted verbatim (after placeholder normalisation), so
+// callers may append ORDER BY / LIMIT inside it; this library does not parse
+// SQL.
+func (m *Model) selectQuery(p *ph, selectClause, cond string) string {
+	cols := m.colsAll
+	if s := strings.TrimSpace(selectClause); s != "" {
+		cols = s
+	}
+	return "SELECT " + cols + " FROM " + m.quoteIdent(m.tableName) +
+		whereClause(m.renderCond(p, cond))
+}
+
+// insertQuery builds "INSERT INTO t (c1,c2)" for the given column names.
+func (m *Model) insertQuery(p *ph, cols []string) string {
+	quoted := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = m.quoteIdent(c)
+	}
+	return "INSERT INTO " + m.quoteIdent(m.tableName) + " (" + strings.Join(quoted, ",") + ")"
+}
+
+// insertSQL assembles a complete INSERT statement, including VALUES:
+//
+//	ignore=false  INSERT INTO t (c1,c2) VALUES (…)
+//	ignore=true   the dialect's skip-duplicate spelling, see below
+//
+// The three dialects put the "ignore duplicates" marker in different places,
+// which is why it cannot be a single string substitution:
+//
+//	MySQL     INSERT IGNORE INTO t (c1,c2) VALUES (…)[1]
+//	SQLite    INSERT OR IGNORE INTO t (c1,c2) VALUES (…)
+//	Postgres  INSERT INTO t (c1,c2) VALUES (…) ON CONFLICT DO NOTHING
+//
+// MySQL and SQLite take a prefix before INTO; Postgres takes a suffix after
+// the whole VALUES list. Building both halves here keeps a caller from pasting
+// the suffix in the wrong place.
+//
+// Two caveats belong to the caller, not to this package:
+//
+//   - MySQL's IGNORE suppresses every error it can demote to a warning (data
+//     truncation, type coercion), not only duplicate keys. It is broader than
+//     "skip duplicates".
+//   - All three forms need a primary key or unique index to decide what
+//     "already exists" means. Without one, nothing is skipped.
+//
+// The Postgres form omits the conflict target, so it applies to any unique
+// constraint — the same breadth as the MySQL form.
+func (m *Model) insertSQL(p *ph, cols []string, rows int, ignore bool) string {
+	header := m.insertQuery(p, cols)
+	if ignore {
+		switch m.dialect.Kind {
+		case KindSQLite:
+			header = "INSERT OR IGNORE INTO " + strings.TrimPrefix(header, "INSERT INTO ")
+		case KindPostgres:
+			// Postgres has no INSERT prefix form; the clause follows VALUES.
+		default: // KindMySQL
+			header = "INSERT IGNORE INTO " + strings.TrimPrefix(header, "INSERT INTO ")
+		}
+	}
+	query := header + " VALUES " + insertValues(p, len(cols), rows)
+	if ignore && m.dialect.Kind == KindPostgres {
+		query += " ON CONFLICT DO NOTHING"
+	}
+	return query
+}
+
+// insertValues renders the VALUES part: one "(?,?,…)" group per row.
+func insertValues(p *ph, colCount, rows int) string {
+	if rows < 1 {
+		rows = 1
+	}
+	var b strings.Builder
+	for r := 0; r < rows; r++ {
+		if r > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('(')
+		for i := 0; i < colCount; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(p.next())
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+// updateQuery builds "UPDATE t SET c1=?,c2=? [WHERE …]".
+// The primary key is never part of SET.
+func (m *Model) updateQuery(p *ph, cond string) string {
+	set := make([]string, len(m.updatable))
+	for i, idx := range m.updatable {
+		set[i] = m.quoteIdent(m.fields[idx].column) + "=" + p.next()
+	}
+	return "UPDATE " + m.quoteIdent(m.tableName) + " SET " + strings.Join(set, ",") +
+		whereClause(m.renderCond(p, cond))
+}
+
+// deleteQuery builds "DELETE FROM t [WHERE …]".
+func (m *Model) deleteQuery(p *ph, cond string) string {
+	return "DELETE FROM " + m.quoteIdent(m.tableName) +
+		whereClause(m.renderCond(p, cond))
+}
+
+// countQuery builds "SELECT COUNT(1) FROM t [WHERE …]".
+func (m *Model) countQuery(p *ph, cond string) string {
+	return "SELECT COUNT(1) FROM " + m.quoteIdent(m.tableName) +
+		whereClause(m.renderCond(p, cond))
+}
+
+// upsertClause returns the dialect-specific "… if the key exists, update
+// instead" tail appended after the VALUES list:
+//
+//	MySQL     ON DUPLICATE KEY UPDATE username=VALUES(username)
+//	Postgres  ON CONFLICT ("username") DO UPDATE SET username=EXCLUDED.username
+//	SQLite    ON CONFLICT (`username`) DO UPDATE SET username=excluded.username
+//
+// MySQL reacts to any unique key and takes no conflict target, so conflict is
+// ignored there. PostgreSQL and SQLite require one, and it must name a unique
+// index that the INSERT provides — usually the primary key.
+//
+// The clause carries no placeholders of its own: VALUES(col), EXCLUDED.col and
+// excluded.col all reference values already bound in the VALUES list, so the
+// argument count stays the same as a plain INSERT.
+//
+// MySQL's VALUES(col) form is deprecated from 8.0.20 (replaced by a row alias,
+// 8.0.19+), but it is the only form 5.5 understands, and it still works on 8.x.
+func (m *Model) upsertClause(conflict, update []string) string {
+	switch m.dialect.Kind {
+	case KindPostgres, KindSQLite:
+		src := "EXCLUDED"
+		if m.dialect.Kind == KindSQLite {
+			src = "excluded"
+		}
+		target := make([]string, len(conflict))
+		for i, c := range conflict {
+			target[i] = m.quoteIdent(c)
+		}
+		return " ON CONFLICT (" + strings.Join(target, ",") + ") DO UPDATE SET " + m.setList(update, src)
+	default: // KindMySQL
+		return " ON DUPLICATE KEY UPDATE " + m.setList(update, "VALUES")
+	}
+}
+
+// setList renders "a=src.a,b=src.b". VALUES(col) is a MySQL function call,
+// EXCLUDED.col / excluded.col a qualified column reference, so the source is
+// rendered as "src(col)" or "src.col" depending on which dialect is in use.
+func (m *Model) setList(update []string, src string) string {
+	set := make([]string, len(update))
+	for i, c := range update {
+		q := m.quoteIdent(c)
+		if src == "VALUES" {
+			set[i] = q + "=VALUES(" + q + ")"
+		} else {
+			set[i] = q + "=" + src + "." + q
+		}
+	}
+	return strings.Join(set, ",")
+}
+
+// existsQuery builds "SELECT 1 FROM t [WHERE …] LIMIT 1", used by Exists to
+// test whether at least one row matches.
+//
+// It deliberately avoids the scalar form SELECT EXISTS(…): that returns a
+// native boolean on PostgreSQL but 0/1 integers on MySQL and SQLite, so
+// scanning it into a fixed Go type breaks per dialect. Asking for one row and
+// reporting whether it arrives needs no value conversion, and the database
+// still stops at the first match. The caller ignores the "1" value entirely.
+//
+// SQL Server spells the row bound TOP 1 rather than LIMIT 1; for that driver
+// run an explicit statement through db.ExecContext instead.
+func (m *Model) existsQuery(p *ph, cond string) string {
+	return "SELECT 1 FROM " + m.quoteIdent(m.tableName) +
+		whereClause(m.renderCond(p, cond)) + " LIMIT 1"
+}
