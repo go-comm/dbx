@@ -22,6 +22,26 @@ import "github.com/go-comm/dbx"
 require github.com/go-comm/dbx v0.0.0
 ```
 
+## 驱动
+
+dbx 不内置任何驱动：驱动由调用方引入并注册（`database/sql` 的约定），`DBConfig.Driver` 填的正是注册名。常用三种：
+
+| 数据库 | Driver 名 | blank import |
+|---|---|---|
+| MySQL | `mysql` | `github.com/go-sql-driver/mysql` |
+| PostgreSQL | `postgres`（`postgresql`、`pgx` 亦可） | `github.com/lib/pq` 或 `github.com/jackc/pgx/v5/stdlib` |
+| SQLite | `sqlite3`（`sqlite` 亦可） | `github.com/mattn/go-sqlite3`（CGO）或 `modernc.org/sqlite`（纯 Go） |
+
+```go
+import (
+    _ "github.com/go-sql-driver/mysql"
+    _ "github.com/lib/pq"
+    _ "modernc.org/sqlite"
+)
+```
+
+驱动名匹配不区分大小写。库能识别上表三个驱动的 DSN 语法并按地址字段自动拼装（`Host`/`Port`/`Username`/`Password`/`DBName`/`Params`，见"多数据库注册表"一节）；其他驱动直接手填 `DSN`。
+
 ## 快速开始
 
 ```go
