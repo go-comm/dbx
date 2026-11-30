@@ -26,7 +26,9 @@ const (
 //
 // A Model copies the active config at construction time, so SetDialect must be
 // called before any MustModel/NewModel (typically from init()); changing it
-// afterwards does not retroactively update already-built models.
+// afterwards does not retroactively update already-built models. A model that
+// was handed its own config through the Dialect option keeps that config
+// regardless of the package default.
 type DialectConfig struct {
 	Kind     DialectKind
 	Left     byte // left quote, 0 disables quoting
@@ -56,9 +58,10 @@ func applyDialect(m *Model) {
 	m.dialect = current
 }
 
-// SetDialect sets the dialect (quoting style, placeholder form and SQL
+// SetDialect sets the default dialect (quoting style, placeholder form and SQL
 // behaviour) that subsequently built models use. It MUST be invoked before any
-// MustModel/NewModel.
+// MustModel/NewModel — except models built with the Dialect option, which
+// carry their own config.
 //
 //	SetDialect(dbx.DialectPostgres)
 //
@@ -66,6 +69,9 @@ func applyDialect(m *Model) {
 // described without touching the package:
 //
 //	SetDialect(dbx.DialectConfig{Kind: dbx.KindPostgres, Left: '[', Right: ']'})
+//
+// For one process serving several flavours at once, prefer dbx.Dialect on the
+// models that differ instead of flipping this global back and forth.
 func SetDialect(d DialectConfig) {
 	dialectMu.Lock()
 	current = d

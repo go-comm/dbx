@@ -179,6 +179,13 @@
 //		dbx.SetDialect(dbx.DialectPostgres)
 //	}
 //
+// It sets the default for models that do not say otherwise. A model can carry
+// its own dialect, which lets one process talk to databases of several
+// flavours at once:
+//
+//	orders := dbx.MustModel(new(Order))                    // package default
+//	audit  := dbx.MustModel(new(AuditLog), dbx.Dialect(dbx.DialectSQLite))
+//
 // A dialect is a DialectConfig value bundling three aspects: which SQL flavour
 // to branch on (DialectConfig.Kind), the identifier quoting characters
 // (Left/Right), and the placeholder form (Numbered). The built-ins are

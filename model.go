@@ -63,6 +63,19 @@ func PK(column string) Option {
 	return func(m *Model) { m.pk = strings.ToLower(strings.TrimSpace(column)) }
 }
 
+// Dialect sets the dialect for this model alone, overriding the package
+// default picked up from SetDialect. Use it when one process talks to
+// databases of more than one flavour:
+//
+//	users := dbx.MustModel(new(User))                       // package default
+//	audit := dbx.MustModel(new(AuditLog), dbx.Dialect(dbx.DialectPostgres))
+//
+// The value is copied into the model at construction, so later SetDialect
+// calls never change a model that was given its own dialect.
+func Dialect(d DialectConfig) Option {
+	return func(m *Model) { m.dialect = d }
+}
+
 // NewModel builds a Model from a struct or a pointer to struct.
 //
 // Table name resolution order:
@@ -117,6 +130,10 @@ func NewModel(v interface{}, opts ...Option) (*Model, error) {
 	if m.pk == "" {
 		m.pk = conventionPK(fields)
 	}
+	// The package default goes in first so a Dialect option can override it for
+	// this model only; rebuildColumns then renders identifiers once, with the
+	// dialect that model will actually use.
+	applyDialect(m)
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -132,7 +149,6 @@ func NewModel(v interface{}, opts ...Option) (*Model, error) {
 			return nil, errorf("dbx: primary key %q does not match any column of %s (columns: %s)", m.pk, t.Name(), strings.Join(m.Columns(), ","))
 		}
 	}
-	applyDialect(m)
 	m.rebuildColumns()
 	return m, nil
 }

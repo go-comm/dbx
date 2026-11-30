@@ -68,6 +68,33 @@ func withDialect(t *testing.T, d DialectConfig) *Model {
 	return MustModel(new(userModel))
 }
 
+// TestDialectOption: a model built with Dialect keeps its own config even
+// while the package default says otherwise, and the default itself is left
+// untouched for models built without the option.
+func TestDialectOption(t *testing.T) {
+	prev := current
+	SetDialect(DialectPostgres) // global default says Postgres
+	t.Cleanup(func() { current = prev })
+
+	m := MustModel(new(userModel), Dialect(DialectMySQL))
+	p := &ph{numbered: false}
+	got := m.selectQuery(p, "", "")
+	want := "SELECT `id`,`username`,`password` FROM `t_user`"
+	if got != want {
+		t.Errorf("per-model selectQuery() = %q, want %q", got, want)
+	}
+	clause := m.upsertClause([]string{"id"}, []string{"username"})
+	if wantClause := " ON DUPLICATE KEY UPDATE `username`=VALUES(`username`)"; clause != wantClause {
+		t.Errorf("per-model upsert clause = %q, want %q", clause, wantClause)
+	}
+
+	// the package default is unchanged: a model without the option follows it
+	m2 := MustModel(new(userModel))
+	if got := m2.selectQuery(p, "", ""); got != `SELECT "id","username","password" FROM "t_user"` {
+		t.Errorf("default selectQuery() = %q, want Postgres-quoted", got)
+	}
+}
+
 // TestUpsertClause_MySQL: ON DUPLICATE KEY UPDATE, VALUES() form (5.5+).
 func TestUpsertClause_MySQL(t *testing.T) {
 	m := withDialect(t, DialectMySQL)

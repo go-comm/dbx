@@ -143,6 +143,13 @@ dbx.SetDialect(dbx.DialectConfig{Kind: dbx.KindPostgres, Left: '[', Right: ']'})
 
 未调用 `SetDialect` 时默认按 `KindMySQL` 处理语句分支、`?` 占位符、无标识符引号。编号方言下，用户传入 condition 中的 `?` 会从已发出列数之后自动重编号，引号字面量内的 `?` 不受影响。
 
+`SetDialect` 只是默认值。需要同一进程同时接几种数据库时，给模型单独指定方言，它不受后续 `SetDialect` 影响：
+
+```go
+orders := dbx.MustModel(new(Order))                                  // 跟随全局默认
+audit  := dbx.MustModel(new(AuditLog), dbx.Dialect(dbx.DialectSQLite)) // 自带方言
+```
+
 ### 多数据库注册表
 
 `Configure / Use / Drop / List` 四个函数按名管理多个数据库。`Configure` 只存连接参数，首次 `Use` 才打开连接——程序启动时声明所有可能用到的库，只为实际用到的付连接代价。
@@ -200,4 +207,3 @@ err := dbx.QueryRowContext(ctx, db.WriteDB(), &u,
 ## 已知限制
 
 - Postgres 的 `INSERT ... RETURNING` 与 MySQL 的 `CALL` 走 `QueryContext` 会被路由到只读副本，需用 `WriteDB()` 显式打主库
-- 方言为全局设置，多库并存时 `SetDialect` 仍生效于全部模型
