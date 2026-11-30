@@ -81,12 +81,17 @@ err = UserModel.ListContext(ctx, db, &users, "", "status=1 ORDER BY id DESC LIMI
 ### 写入
 
 ```go
-// 单条或多条，多条合成一条多行 INSERT
+// 单条或多条，多条合成一条多行 INSERT（单次上限 200 行，超限报错而非分批）
 res, err := UserModel.InsertContext(ctx, db, u1, u2)
 id, _ := res.LastInsertId()
 
 // 用辅助函数把两步合成一步，结果在出错时不被使用
 id, err := dbx.LastInsertId(UserModel.InsertContext(ctx, db, u))
+
+// Postgres 驱动不支持 LastInsertId，取自增主键用裸 SQL + RETURNING：
+var id int64
+err = dbx.QueryRowContext(ctx, db, &id,
+    "INSERT INTO t_user (username) VALUES ($1) RETURNING id", "bob")
 
 // upsert：冲突时更新可写列
 res, err := UserModel.UpsertContext(ctx, db, dbx.UpsertOpts{}, u)

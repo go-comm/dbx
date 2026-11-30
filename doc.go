@@ -81,10 +81,11 @@
 //
 // # Writes
 //
-// InsertContext accepts one or more records and emits a single multi-row
-// statement. UpdateContext writes the non-key, non-readonly columns of a
-// record. DeleteContext requires a condition, and refuses an empty one so a
-// stray variable cannot truncate a table; DeleteByPK targets one record.
+// InsertContext accepts one or more records (up to 200) and emits a single
+// multi-row statement. Exceeding 200 records is refused, not split; chunk large
+// batches yourself. UpdateContext writes the non-key, non-readonly
+// columns of a record. DeleteContext requires a condition, and refuses an empty
+// one so a stray variable cannot truncate a table; DeleteByPK targets one record.
 //
 //	res, err := UserModel.InsertContext(ctx, db, u1, u2)
 //	id, _ := res.LastInsertId()
@@ -94,7 +95,15 @@
 // never used when the error is non-nil:
 //
 //	id, err := dbx.LastInsertId(UserModel.InsertContext(ctx, db, u))
-//	n, err := dbx.RowsAffected(UserModel.DeleteContext(ctx, db, "status=?", "old"))
+//
+// \tn, err := dbx.RowsAffected(UserModel.DeleteContext(ctx, db, "status=?", "old"))
+//
+// PostgreSQL's drivers do not support sql.Result.LastInsertId; read a generated
+// key there with a raw INSERT … RETURNING through dbx.QueryRowContext:
+//
+// \tvar id int64
+// \terr := dbx.QueryRowContext(ctx, db, &id,
+// \t    "INSERT INTO t_user (username) VALUES ($1) RETURNING id", "bob")
 //
 // InsertIgnoreContext inserts the same way but skips rows whose key already
 // exists, spelling it in the dialect's own way:

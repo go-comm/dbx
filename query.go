@@ -12,6 +12,13 @@ import (
 // mirrors sql.ErrNoRows so callers can test with errors.Is.
 var ErrNoRows = sql.ErrNoRows
 
+// maxInsertRows is the maximum number of records a single InsertContext,
+// InsertIgnoreContext, or UpsertContext call may carry. Exceeding it is
+// refused up front so a caller must chunk large batches explicitly — this
+// keeps the multi-row statement within every supported driver's parameter
+// limit without silent splitting.
+const maxInsertRows = 200
+
 // ---------------------------------------------------------------------------
 // Model query methods
 //
@@ -67,9 +74,9 @@ func (m *Model) GetContext(ctx context.Context, db DB, dest interface{}, selectC
 	defer rows.Close()
 
 	// Assign into the named err so the deferred logger sees the scan outcome.
-	// scanRowInto returns ErrNoRows when empty; we must NOT wrap that (it would
-	// break errors.Is(err, ErrNoRows) because wrapQuery uses %v not %w). All
-	// other errors get the query annotation.
+	// scanRowInto returns ErrNoRows when empty: it is returned unwrapped so the
+	// caller sees a clean sql.ErrNoRows with no query text. All other errors get
+	// the query annotation (wrapQuery wraps with %w, so errors.Is still works).
 	if err = scanRowInto(rows, sv, di); err != nil {
 		if errors.Is(err, ErrNoRows) {
 			return ErrNoRows
@@ -184,8 +191,8 @@ func (m *Model) CountContext(ctx context.Context, db DB, whereClause string, arg
 	return n, err
 }
 
-// InsertContext inserts one or more records. Each value must be the model
-// struct or a pointer to it.
+// InsertContext inserts one or more records (up to maxInsertRows). Each value
+// must be the model struct or a pointer to it.
 //
 // Read-only fields (db:",readonly") are never part of the column list.
 // Optional fields (db:",omitempty") that are zero in every record are also
@@ -193,17 +200,18 @@ func (m *Model) CountContext(ctx context.Context, db DB, whereClause string, arg
 // record provides a value, the column is included and the records that leave
 // it empty contribute NULL.
 //
-// All records are inserted in a single statement.
+// All records are inserted in a single statement. Exceeding maxInsertRows is
+// an error, not a silent split; chunk large batches yourself if you need more.
 func (m *Model) InsertContext(ctx context.Context, db DB, values ...interface{}) (sql.Result, error) {
+	if len(values) > maxInsertRows {
+		return nil, errorf("dbx: InsertContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
+	}
 	cols, structs, args, err := m.prepareInsert(values)
 	if err != nil {
 		return nil, err
 	}
 	p := &ph{numbered: m.dialect.Numbered}
 	query := m.insertSQL(p, cols, len(structs), false)
-
-	// ExecContext is atomic — the statement is fully applied when it returns —
-	// so a direct finish call captures both duration and error accurately.
 	timer := startTimer()
 	res, err := db.ExecContext(ctx, query, args...)
 	timer.finish(query, args, err)
@@ -226,13 +234,15 @@ func (m *Model) InsertContext(ctx context.Context, db DB, values ...interface{})
 // details on writable columns, multi-row statements, and the caveat about
 // MySQL's IGNORE suppressing non-duplicate warnings.
 func (m *Model) InsertIgnoreContext(ctx context.Context, db DB, values ...interface{}) (sql.Result, error) {
+	if len(values) > maxInsertRows {
+		return nil, errorf("dbx: InsertIgnoreContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
+	}
 	cols, structs, args, err := m.prepareInsert(values)
 	if err != nil {
 		return nil, err
 	}
 	p := &ph{numbered: m.dialect.Numbered}
 	query := m.insertSQL(p, cols, len(structs), true)
-
 	timer := startTimer()
 	res, err := db.ExecContext(ctx, query, args...)
 	timer.finish(query, args, err)
@@ -280,6 +290,9 @@ type UpsertOpts struct {
 //     statement would conflict on the same key ("command cannot affect row a
 //     second time"). MySQL and SQLite do not have this restriction.
 func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, values ...interface{}) (sql.Result, error) {
+	if len(values) > maxInsertRows {
+		return nil, errorf("dbx: UpsertContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
+	}
 	cols, structs, args, err := m.prepareInsert(values)
 	if err != nil {
 		return nil, err
@@ -600,10 +613,11 @@ func affected(res sql.Result) (int64, error) {
 
 // wrapQuery annotates a driver error with the statement that produced it,
 // which is the single most useful piece of context when debugging a model
-// mapping problem.
+// mapping problem. It wraps with %w so errors.Is / errors.As still reach the
+// driver's own error type.
 func wrapQuery(err error, query string) error {
 	if err == nil {
 		return nil
 	}
-	return errorf("dbx: %v\n\tquery: %s", err, query)
+	return errorf("dbx: %w\n\tquery: %s", err, query)
 }

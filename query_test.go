@@ -892,3 +892,93 @@ func TestRowsAffected_Helper(t *testing.T) {
 		t.Errorf("n = %d, want 0 on error", n)
 	}
 }
+
+// --- multi-row INSERT row-count limit (A2) ---
+
+func TestInsertContext_ExceedsMaxRows(t *testing.T) {
+	defer SetDialect(DialectConfig{})
+	SetDialect(DialectMySQL)
+
+	type r struct {
+		ID int64 `db:"id,primary"`
+	}
+	m := mustModel(t, new(r))
+
+	db, st := newFakeDB(t)
+	values := make([]interface{}, 0, maxInsertRows+1)
+	for i := 1; i <= maxInsertRows+1; i++ {
+		values = append(values, &r{ID: int64(i)})
+	}
+
+	_, err := InsertContext(context.Background(), db, m, values...)
+	if err == nil {
+		t.Fatal("expected an error for exceeding maxInsertRows")
+	}
+	if len(st.Queries) != 0 {
+		t.Fatalf("no statement should run before the check, got %d", len(st.Queries))
+	}
+}
+
+func TestInsertContext_WithinMaxRows(t *testing.T) {
+	defer SetDialect(DialectConfig{})
+	SetDialect(DialectMySQL)
+
+	type r struct {
+		ID int64 `db:"id,primary"`
+	}
+	m := mustModel(t, new(r))
+
+	db, st := newFakeDB(t)
+	values := make([]interface{}, 0, maxInsertRows)
+	for i := 1; i <= maxInsertRows; i++ {
+		values = append(values, &r{ID: int64(i)})
+	}
+	if _, err := InsertContext(context.Background(), db, m, values...); err != nil {
+		t.Fatalf("InsertContext: %v", err)
+	}
+	if len(st.Queries) != 1 {
+		t.Fatalf("expected a single statement, got %d", len(st.Queries))
+	}
+}
+
+// --- wrapQuery keeps the driver error reachable (A4) ---
+
+type testDriverErr struct{ code int }
+
+func (e *testDriverErr) Error() string { return "driver error" }
+
+func TestWrapQuery_ErrorsIsAndAs(t *testing.T) {
+	db, st := newFakeDB(t)
+	sentinel := &testDriverErr{code: 1062}
+	st.ExecErr = sentinel
+
+	type r0 struct {
+		ID int64 `db:"id,primary"`
+	}
+	m := mustModel(t, new(r0))
+	_, err := InsertContext(context.Background(), db, m, &r0{ID: 1})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	var de *testDriverErr
+	if !errors.As(err, &de) {
+		t.Fatalf("errors.As should reach the driver error, got %v", err)
+	}
+	if de.code != 1062 {
+		t.Errorf("code = %d, want 1062", de.code)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Error("errors.Is should match the sentinel error")
+	}
+}
+
+// mustModel builds a Model from a plain struct (no Modeler required) and fails
+// the test on error.
+func mustModel(t *testing.T, v interface{}) *Model {
+	t.Helper()
+	m, err := NewModel(v)
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	return m
+}
