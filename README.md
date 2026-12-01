@@ -120,6 +120,25 @@ func (b *Base) BeforeUpdate(ctx context.Context) error { b.UpdatedAt = time.Now(
 - 记录必须传指针——值接收者无法被修改，传值记录会被直接报错
 - readonly 字段即使钩子赋值也不写
 
+### NULL 列
+
+可空列用 `NullString` / `NullBool` / `NullInt` / `NullInt32` / `NullInt64` / `NullFloat32` / `NullFloat64` / `NullTime`，直接扫 NULL、干净出 JSON：
+
+```go
+type OpLog struct {
+    ID     string     `db:"id,primary"`
+    Detail NullString `db:"detail"`  // TEXT NULL 扫进 string 会报错，这里不会
+    At     NullTime   `db:"at"`
+}
+```
+
+- **读**：`Scan` 按 `database/sql` 规则接受 string/[]byte/数字/bool，NULL → `Valid=false`
+- **写**：零值即 NULL，`omitempty` 天然只跳过 NULL；有值时 `Value()` 返回裸值
+- **JSON**：有值出 `"x"`/`42`/`true`，NULL 出 `null`——不像 `sql.NullString` 那样包一层 `{"String":"","Valid":false}`
+- `NullInt*` 遇 float 截断、拒绝 bool（避免掩盖类型错配）；`NullInt32` 超出 int32 范围报错而不是截断高位（对应 SQL Server/MySQL 的 INT 列）；`NullFloat32` 对应 REAL/FLOAT 列宽，窄化静默舍入与 SQL 行为一致
+- **数组列**：`NullStrings` / `NullInts` / `NullInt64s` 把 JSON 数组存进 TEXT/JSON 列——nil 即 NULL，有值写 `["a","b"]`。它们是命名 slice 而不是带 `Valid` 的结构体，所以 `omitempty` 天然跳过 nil、JSON 也直接出 `null` / `[1,2,3]`，不需要自定义 `MarshalJSON`；非 nil 的空 list 是真·空列表、写 `[]`，与 NULL 不是一回事
+- **JSON 钩子**：`NullString` 与三个数组类型走 `JSONer` 接口；默认后端是 `encoding/json` + 手写字符串快路径（`internal/jsonutil`，钉死与 encoding/json 逐字节一致），`dbx.SetJSON(jsonx.StandardAPI)` 可整体换成 jsoniter / goccy / sonic 驱动（dbx 自身仍零依赖）。在 init/main 里设置一次，`SetJSON(nil)` 还原默认。`NullBool` / `NullInt` / `NullInt32` / `NullInt64` 仍直接用字面量与 strconv 生成，不经钩子；`NullFloat32` / `NullFloat64` 走 `internal/jsonutil`（复刻 encoding/json 的浮点编码器，逐字节一致，拒绝 NaN/Inf），同样不经钩子
+
 ### 事务
 
 ```go

@@ -22,6 +22,10 @@
 //
 //	var UserModel = dbx.MustModel(new(User))
 //
+// NewModel is the same construction without the panic: it returns the model
+// and an error, so a caller that must not crash can report a misconfiguration
+// instead of unwinding through init().
+//
 // A Model holds metadata only. It never holds a database handle, so the same
 // model can be used against a *sql.DB, a *sql.Conn or a *sql.Tx, and a
 // package-level model is safe for concurrent use.
@@ -105,6 +109,10 @@
 // PostgreSQL but 0/1 integers on MySQL and SQLite. SQL Server spells the row
 // bound TOP 1; for that driver run an explicit statement through db.ExecContext.
 //
+// CountContext counts the matching rows instead of testing for any:
+//
+//	n, err := UserModel.CountContext(ctx, db, "status=?", "pending")
+//
 // # Writes
 //
 // InsertContext accepts one or more records (up to 200) and emits a single
@@ -137,14 +145,14 @@
 //
 //	id, err := dbx.LastInsertId(UserModel.InsertContext(ctx, db, u))
 //
-// \tn, err := dbx.RowsAffected(UserModel.DeleteContext(ctx, db, "status=?", "old"))
+//	n, err := dbx.RowsAffected(UserModel.DeleteContext(ctx, db, "status=?", "old"))
 //
 // PostgreSQL's drivers do not support sql.Result.LastInsertId; read a generated
 // key there with a raw INSERT … RETURNING through dbx.QueryRowContext:
 //
-// \tvar id int64
-// \terr := dbx.QueryRowContext(ctx, db, &id,
-// \t    "INSERT INTO t_user (username) VALUES ($1) RETURNING id", "bob")
+//	var id int64
+//	err := dbx.QueryRowContext(ctx, db, &id,
+//	    "INSERT INTO t_user (username) VALUES ($1) RETURNING id", "bob")
 //
 // InsertIgnoreContext inserts the same way but skips rows whose key already
 // exists, spelling it in the dialect's own way:
@@ -250,6 +258,59 @@
 // In numbered modes ($1, @p1) the placeholders inside a user-supplied condition
 // are renumbered automatically, continuing the count from the columns already
 // emitted, and question marks inside quoted literals are left alone.
+//
+// # Nulls
+//
+// A nullable column maps to NullString, NullBool, NullInt, NullInt32, NullInt64,
+// NullFloat32, NullFloat64, NullTime, NullStrings, NullInts or NullInt64s:
+//
+//	type OpLog struct {
+//	    ID     string     `db:"id,primary"`
+//	    Detail NullString `db:"detail"`  // TEXT NULL scans cleanly
+//	    At     NullTime   `db:"at"`
+//	}
+//
+// Scanning a NULL into a plain string fails in the driver; sql.NullString
+// scans it but marshals as {"String":"","Valid":false} and pollutes JSON.
+// These types scan and write NULL the same way database/sql does, and marshal
+// bare: a value becomes "x", 42, true; a NULL becomes null, exactly like a
+// plain field.
+//
+// The zero value is NULL: {String:"", Valid:false} is IsZero, so the omitempty
+// tag skips NULL columns on INSERT and writes every column that has a value.
+// On the write side Value() returns nil for NULL. Scan accepts the same driver
+// values database/sql accepts (string, []byte, numbers, bools); NullInt,
+// NullInt32 and NullInt64 truncate floats and refuse bools, because mapping
+// true to 1 would hide a schema mismatch. NullInt32 additionally rejects a
+// driver value outside int32 rather than dropping the high bits. NullFloat32
+// narrows a wider driver value silently, as SQL itself rounds it.
+//
+// A list column has no native type in MySQL, SQLite or SQL Server, so
+// NullStrings, NullInts and NullInt64s hold a JSON array in a TEXT / JSON
+// column: nil is NULL, a list writes as ["a","b"]. They are named slices
+// rather than structs with a Valid flag, so reflect reports a nil slice as
+// IsZero and omitempty skips it, and encoding/json already renders nil as null
+// and a list as a bare array — no MarshalJSON to write. Scan decodes a JSON
+// array and also accepts the typed slice directly; a malformed array leaves
+// the list nil. A non-nil empty slice is a real empty list and writes "[]",
+// which is not NULL.
+//
+// NullString and the three slice types serialize through the JSONer hook. The
+// default backend is encoding/json with the hand-written string fast paths
+// from internal/jsonutil, so NullString stays fast until a faster library is
+// plugged in. SetJSON swaps the whole backend for one such as jsonx's jsoniter,
+// goccy or sonic driver.
+//
+// # JSON hook
+//
+// SetJSON replaces the JSON implementation used by the Null types:
+//
+//	dbx.SetJSON(jsonx.StandardAPI)
+//
+// jsonx's API — encoding/json, jsoniter, goccy and sonic — satisfies the
+// JSONer interface, so dbx itself stays dependency-free. Set it once during
+// init or main: the hook is read by every Scan and Value call, and replacing
+// it mid-flight is a data race. SetJSON(nil) restores encoding/json.
 //
 // # Nulls and scanning
 //
