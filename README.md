@@ -102,16 +102,23 @@ n, err := UserModel.UpdateColumnsContext(ctx, db, &u, []string{"password"})
 n, err = UserModel.UpdateColumnsContext(ctx, db, &u,
     []string{"username", "version=version+1"}, "id=?", 42)
 
-// upsert：冲突时更新可写列
-res, err := UserModel.UpsertContext(ctx, db, dbx.UpsertOpts{}, u)
+### 钩子
 
-// 忽略已存在主键（方言自动适配）
-res, err := UserModel.InsertIgnoreContext(ctx, db, u)
+模型（或嵌入基类）实现 `BeforeCreate` / `BeforeUpdate` 即可自己填 `created_at` / `updated_at`，仓储方法里不再手工赋值：
 
-// 删除：空 condition 被拒绝，防止误清表
-_, err = UserModel.DeleteContext(ctx, db, "status=?", "old")
-_, err = UserModel.DeleteByPK(ctx, db, u)
+```go
+type Base struct {
+    CreatedAt time.Time `db:"created_at"`
+    UpdatedAt time.Time `db:"updated_at"`
+}
+func (b *Base) BeforeCreate(ctx context.Context) error { b.CreatedAt = time.Now().UTC(); return nil }
+func (b *Base) BeforeUpdate(ctx context.Context) error { b.UpdatedAt = time.Now().UTC(); return nil }
 ```
+
+- `BeforeCreate` 在每条记录 INSERT 前运行（列选择之前，钩子填的字段照常进 INSERT）；`BeforeUpdate` 在 `UpdateContext`/`UpdateColumnsContext` 拼 SET 前运行一次
+- 钩子返回 error 即中止、不执行 SQL，错误原样返回
+- 记录必须传指针——值接收者无法被修改，传值记录会被直接报错
+- readonly 字段即使钩子赋值也不写
 
 ### 事务
 

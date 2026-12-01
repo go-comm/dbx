@@ -898,6 +898,126 @@ func TestUpdateColumnsContext_Rejects(t *testing.T) {
 	}
 }
 
+// hookedModel exercises the BeforeCreate / BeforeUpdate lifecycle hooks:
+// BeforeCreate fills created_at, BeforeUpdate rewrites username.
+type hookedModel struct {
+	ID        string `db:"id,primary"`
+	Username  string `db:"username"`
+	CreatedAt int64  `db:"created_at"`
+}
+
+func (h *hookedModel) BeforeCreate(ctx context.Context) error {
+	h.CreatedAt = 99
+	return nil
+}
+
+func (h *hookedModel) BeforeUpdate(ctx context.Context) error {
+	h.Username = "hooked"
+	return nil
+}
+
+func (h hookedModel) PrimaryKey() string { return "id" }
+func (h hookedModel) TableName() string  { return "hooked_model" }
+
+type failingCreateModel struct{ hookedModel }
+
+func (f *failingCreateModel) BeforeCreate(context.Context) error { return errors.New("boom") }
+
+type failingUpdateModel struct{ hookedModel }
+
+func (f *failingUpdateModel) BeforeUpdate(context.Context) error { return errors.New("boom") }
+
+// valueHookModel implements the hook with a value receiver, which dbx refuses
+// for a value record because the mutation would be lost.
+type valueHookModel struct{ hookedModel }
+
+func (v valueHookModel) BeforeCreate(context.Context) error { return nil }
+
+func TestBeforeCreate_FillsColumns(t *testing.T) {
+	db, st := newFakeDB(t)
+	m := MustModel(new(hookedModel))
+	h := hookedModel{ID: "42", Username: "bob"}
+	if _, err := m.InsertContext(context.Background(), db, &h); err != nil {
+		t.Fatalf("InsertContext error: %v", err)
+	}
+	want := "INSERT INTO hooked_model (id,username,created_at) VALUES (?,?,?)"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	args := st.lastArgs()
+	if len(args) != 3 || args[0] != driver.Value("42") || args[1] != driver.Value("bob") || args[2] != driver.Value(int64(99)) {
+		t.Errorf("args = %v", args)
+	}
+	if h.CreatedAt != 99 {
+		t.Errorf("h.CreatedAt = %d, want the hook to have set 99", h.CreatedAt)
+	}
+}
+
+func TestBeforeCreate_ErrorAborts(t *testing.T) {
+	db, st := newFakeDB(t)
+	m := MustModel(new(failingCreateModel))
+	_, err := m.InsertContext(context.Background(), db, &failingCreateModel{hookedModel: hookedModel{ID: "42"}})
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("err = %v, want boom", err)
+	}
+	if st.lastQuery() != "" {
+		t.Errorf("no statement should run, got %q", st.lastQuery())
+	}
+}
+
+func TestBeforeUpdate_RewritesSetValues(t *testing.T) {
+	db, st := newFakeDB(t)
+	m := MustModel(new(hookedModel))
+	u := hookedModel{ID: "42", Username: "orig"}
+	if _, err := m.UpdateContext(context.Background(), db, &u, ""); err != nil {
+		t.Fatalf("UpdateContext error: %v", err)
+	}
+	// UpdateContext writes every updatable column: username (rewritten by the
+	// hook) and created_at (left zero by the hook, still written).
+	want := "UPDATE hooked_model SET username=?,created_at=? WHERE id=?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	args := st.lastArgs()
+	if len(args) != 3 || args[0] != driver.Value("hooked") || args[1] != driver.Value(int64(0)) || args[2] != driver.Value("42") {
+		t.Errorf("args = %v", args)
+	}
+}
+
+func TestBeforeUpdate_UpdateColumnsContext(t *testing.T) {
+	db, st := newFakeDB(t)
+	m := MustModel(new(hookedModel))
+	u := hookedModel{ID: "42", Username: "orig"}
+	if _, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username"}, ""); err != nil {
+		t.Fatalf("UpdateColumnsContext error: %v", err)
+	}
+	args := st.lastArgs()
+	if len(args) != 2 || args[0] != driver.Value("hooked") || args[1] != driver.Value("42") {
+		t.Errorf("args = %v", args)
+	}
+}
+
+func TestBeforeUpdate_ErrorAborts(t *testing.T) {
+	db, st := newFakeDB(t)
+	m := MustModel(new(failingUpdateModel))
+	_, err := m.UpdateContext(context.Background(), db, &failingUpdateModel{hookedModel: hookedModel{ID: "42"}}, "")
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("err = %v, want boom", err)
+	}
+	if st.lastQuery() != "" {
+		t.Errorf("no statement should run, got %q", st.lastQuery())
+	}
+}
+
+func TestHook_ValueRecordRefused(t *testing.T) {
+	db, _ := newFakeDB(t)
+	m := MustModel(new(valueHookModel))
+	_, err := m.InsertContext(context.Background(), db, valueHookModel{hookedModel: hookedModel{ID: "42"}})
+	if err == nil || !strings.Contains(err.Error(), "not a pointer") {
+		t.Fatalf("err = %v, want refusal of a value record", err)
+	}
+}
+
 func TestNumberedPlaceholders_EndToEnd(t *testing.T) {
 	prev := current
 	SetDialect(DialectPostgres)

@@ -67,6 +67,32 @@
 // shadows a same-named column coming from an embedded struct. Embedded
 // *struct is rejected at registration time.
 //
+// # Hooks
+//
+// A model struct, or a base struct embedded in it, can implement BeforeCreate
+// or BeforeUpdate to fill fields such as created_at / updated_at itself:
+//
+//	type Base struct {
+//	    CreatedAt time.Time `db:"created_at"`
+//	    UpdatedAt time.Time `db:"updated_at"`
+//	}
+//	func (b *Base) BeforeCreate(ctx context.Context) error { b.CreatedAt = time.Now().UTC(); return nil }
+//	func (b *Base) BeforeUpdate(ctx context.Context) error { b.UpdatedAt = time.Now().UTC(); return nil }
+//
+// BeforeCreate runs once per record before INSERT (InsertContext,
+// InsertIgnoreContext, UpsertContext), after the record is validated and
+// before its columns are chosen, so a field the hook fills is inserted like
+// any other. BeforeUpdate runs once before UpdateContext or
+// UpdateColumnsContext reads the values for its SET list. A hook that returns
+// an error aborts the statement without running any SQL, and the error is
+// returned as it is.
+//
+// Two rules to keep in mind. The record must be passed as a pointer: a hook
+// mutates fields, and a value receiver cannot be observed by the caller, so a
+// value record implementing the hook is refused up front. And read-only fields
+// stay read-only: assigning a db:",readonly" field inside a hook has no
+// effect on the written columns.
+//
 // # Existence checks
 //
 // Exists reports whether at least one row matches, without loading data:

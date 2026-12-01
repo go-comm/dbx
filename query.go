@@ -206,7 +206,7 @@ func (m *Model) InsertContext(ctx context.Context, db DB, values ...interface{})
 	if len(values) > maxInsertRows {
 		return nil, errorf("dbx: InsertContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
 	}
-	cols, structs, args, err := m.prepareInsert(values)
+	cols, structs, args, err := m.prepareInsert(ctx, values)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +239,7 @@ func (m *Model) InsertIgnoreContext(ctx context.Context, db DB, values ...interf
 	if len(values) > maxInsertRows {
 		return nil, errorf("dbx: InsertIgnoreContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
 	}
-	cols, structs, args, err := m.prepareInsert(values)
+	cols, structs, args, err := m.prepareInsert(ctx, values)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, value
 	if len(values) > maxInsertRows {
 		return nil, errorf("dbx: UpsertContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
 	}
-	cols, structs, args, err := m.prepareInsert(values)
+	cols, structs, args, err := m.prepareInsert(ctx, values)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +389,7 @@ func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, value
 // prepareInsert is the shared head of every INSERT variant: it expands the
 // values into structs, unions the writable columns, and builds the argument
 // list (NULL for omitted omitempty fields).
-func (m *Model) prepareInsert(values []interface{}) (cols []string, structs []reflect.Value, args []interface{}, err error) {
+func (m *Model) prepareInsert(ctx context.Context, values []interface{}) (cols []string, structs []reflect.Value, args []interface{}, err error) {
 	if len(values) == 0 {
 		return nil, nil, nil, errors.New("dbx: insert called with no values")
 	}
@@ -398,6 +398,9 @@ func (m *Model) prepareInsert(values []interface{}) (cols []string, structs []re
 	for i, v := range values {
 		sv, err := structValue(v, m)
 		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := m.runBeforeCreate(ctx, v); err != nil {
 			return nil, nil, nil, err
 		}
 		structs[i] = sv
@@ -439,6 +442,9 @@ func (m *Model) prepareInsert(values []interface{}) (cols []string, structs []re
 func (m *Model) UpdateContext(ctx context.Context, db DB, value interface{}, whereClause string, args ...interface{}) (int64, error) {
 	sv, err := structValue(value, m)
 	if err != nil {
+		return 0, err
+	}
+	if err := m.runBeforeUpdate(ctx, value); err != nil {
 		return 0, err
 	}
 
@@ -503,6 +509,9 @@ func (m *Model) UpdateColumnsContext(ctx context.Context, db DB, value interface
 	}
 	sv, err := structValue(value, m)
 	if err != nil {
+		return 0, err
+	}
+	if err := m.runBeforeUpdate(ctx, value); err != nil {
 		return 0, err
 	}
 
@@ -617,6 +626,33 @@ func (m *Model) DeleteByPK(ctx context.Context, db DB, value interface{}) (int64
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+// runBeforeCreate calls the record's BeforeCreate hook, if it implements one.
+// The record must be a pointer: a hook mutates fields, and a value receiver
+// cannot be observed by the caller.
+func (m *Model) runBeforeCreate(ctx context.Context, v interface{}) error {
+	h, ok := v.(BeforeCreater)
+	if !ok {
+		return nil
+	}
+	if reflect.TypeOf(v).Kind() != reflect.Ptr {
+		return errorf("dbx: BeforeCreate on %s: the record implements BeforeCreater but is not a pointer, so the hook's changes would be lost", m.typ.Name())
+	}
+	return h.BeforeCreate(ctx)
+}
+
+// runBeforeUpdate calls the record's BeforeUpdate hook, if it implements one.
+// The same pointer rule as runBeforeCreate applies.
+func (m *Model) runBeforeUpdate(ctx context.Context, v interface{}) error {
+	h, ok := v.(BeforeUpdater)
+	if !ok {
+		return nil
+	}
+	if reflect.TypeOf(v).Kind() != reflect.Ptr {
+		return errorf("dbx: BeforeUpdate on %s: the record implements BeforeUpdater but is not a pointer, so the hook's changes would be lost", m.typ.Name())
+	}
+	return h.BeforeUpdate(ctx)
+}
 
 // whereArgs mirrors destPKArgs for Update: the key value goes last.
 func whereArgs(m *Model, sv reflect.Value, whereClause string) []interface{} {

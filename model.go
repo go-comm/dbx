@@ -1,6 +1,7 @@
 package dbx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -24,6 +25,40 @@ func errNotStruct(t reflect.Type) error {
 type Modeler interface {
 	PrimaryKey() string
 	TableName() string
+}
+
+// BeforeCreater is implemented by a model struct, or by a base struct embedded
+// in it, whose BeforeCreate hook fills fields such as created_at before an
+// INSERT. It runs once per record, after the record is validated and before
+// its columns are chosen, so a field the hook fills is inserted like any other.
+//
+//	func (b *Base) BeforeCreate(ctx context.Context) error {
+//	    b.CreatedAt = time.Now().UTC()
+//	    return nil
+//	}
+//
+// The record must be passed as a pointer: a hook mutates fields, and a value
+// receiver cannot be observed by the caller, so a value record implementing
+// the hook is refused up front. A hook that returns an error aborts the
+// statement without running any SQL; the error is returned as it is.
+type BeforeCreater interface {
+	BeforeCreate(ctx context.Context) error
+}
+
+// BeforeUpdater is implemented by a model struct, or by a base struct embedded
+// in it, whose BeforeUpdate hook fills fields such as updated_at before an
+// UPDATE. It runs once, before UpdateContext or UpdateColumnsContext reads the
+// values for its SET list.
+//
+//	func (b *Base) BeforeUpdate(ctx context.Context) error {
+//	    b.UpdatedAt = time.Now().UTC()
+//	    return nil
+//	}
+//
+// The same rules as BeforeCreater apply: the record must be a pointer, and a
+// hook error aborts the statement without running any SQL.
+type BeforeUpdater interface {
+	BeforeUpdate(ctx context.Context) error
 }
 
 // Model holds the metadata of one mapped table. It carries no database
