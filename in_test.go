@@ -166,7 +166,7 @@ func TestIn_NumberedDialect(t *testing.T) {
 		t.Fatalf("In error: %v", err)
 	}
 	// In produces "?"-placeholders; the model then numbers them.
-	got := m.renderCond(&ph{numbered: true}, cond)
+	got := m.renderCond(&ph{style: phDollar}, cond)
 	if want := "id in ($1,$2) and status = $3"; got != want {
 		t.Errorf("renderCond = %q, want %q", got, want)
 	}

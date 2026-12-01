@@ -188,11 +188,13 @@
 //
 // A dialect is a DialectConfig value bundling three aspects: which SQL flavour
 // to branch on (DialectConfig.Kind), the identifier quoting characters
-// (Left/Right), and the placeholder form (Numbered). The built-ins are
+// (Left/Right), and the placeholder form (Placeholder: ?, $1, @p1). The
+// built-ins are
 //
-//	DialectMySQL    → KindMySQL,    `backtick` quoting, ? placeholders
-//	DialectPostgres → KindPostgres, "double-quote" quoting, $1 placeholders
-//	DialectSQLite   → KindSQLite,   `backtick` quoting, ? placeholders
+//	DialectMySQL     → KindMySQL,     `backtick` quoting, ? placeholders
+//	DialectPostgres  → KindPostgres,  "double-quote" quoting, $1 placeholders
+//	DialectSQLite    → KindSQLite,    `backtick` quoting, ? placeholders
+//	DialectSQLServer → KindSQLServer, [bracket] quoting, @p1 placeholders
 //
 // A custom flavour is a plain value, so nothing needs to be added to the
 // package to describe one:
@@ -204,8 +206,8 @@
 // dialect (e.g. InsertIgnoreContext). DialectConfig is a struct value, so the
 // statement-shape and the style can be combined freely.
 //
-// In numbered mode the placeholders inside a user-supplied condition are
-// renumbered automatically, continuing the count from the columns already
+// In numbered modes ($1, @p1) the placeholders inside a user-supplied condition
+// are renumbered automatically, continuing the count from the columns already
 // emitted, and question marks inside quoted literals are left alone.
 //
 // # Nulls and scanning

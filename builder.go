@@ -5,21 +5,39 @@ import (
 	"strings"
 )
 
-// ph generates placeholder tokens. In numbered mode ($1, $2, …) it keeps a
+// phStyle selects which placeholder form ph.next emits.
+type phStyle int
+
+const (
+	phQ      phStyle = iota // ?
+	phDollar                // $1, $2, …
+	phAt                    // @p1, @p2, …
+)
+
+// ph generates placeholder tokens. In numbered modes ($1, @p1, …) it keeps a
 // counter so a whole statement is numbered consistently, including the
 // placeholders inside a user-supplied condition.
 type ph struct {
-	numbered bool
-	n        int
+	style phStyle
+	n     int
 }
 
 // next returns the next placeholder token.
 func (p *ph) next() string {
 	p.n++
-	if p.numbered {
+	switch p.style {
+	case phDollar:
 		return "$" + strconv.Itoa(p.n)
+	case phAt:
+		return "@p" + strconv.Itoa(p.n)
+	default:
+		return "?"
 	}
-	return "?"
+}
+
+// ph returns a placeholder generator seeded from the model's dialect.
+func (m *Model) ph() *ph {
+	return &ph{style: phStyle(m.dialect.Placeholder)}
 }
 
 // normalizeCond trims a condition and drops a leading WHERE keyword, so both
@@ -47,7 +65,7 @@ func normalizeCond(cond string) string {
 // In numbered mode the counter continues from the placeholders already
 // emitted, which keeps $1,$2,… monotonic across the whole statement.
 func (m *Model) renderCond(p *ph, cond string) string {
-	if !m.dialect.Numbered {
+	if m.dialect.Placeholder == PlaceholderQ {
 		return cond
 	}
 	var b strings.Builder
@@ -250,6 +268,75 @@ func (m *Model) setList(update []string, src string) string {
 	return strings.Join(set, ",")
 }
 
+// mergeSource builds the "USING (VALUES (…)) AS source (c1,c2,…)" half of a
+// MERGE. The placeholders inside VALUES are the only bound arguments, so the
+// argument count matches a plain INSERT of the same rows.
+func (m *Model) mergeSource(p *ph, cols []string, rows int) string {
+	quoted := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = m.quoteIdent(c)
+	}
+	return " USING (VALUES " + insertValues(p, len(cols), rows) + ") AS source (" + strings.Join(quoted, ",") + ")"
+}
+
+// mergeOn builds "ON target.c1=source.c1 AND target.c2=source.c2" from the
+// conflict columns. SQL Server MERGE has no "any unique key" form, so a
+// conflict target is mandatory.
+func (m *Model) mergeOn(conflict []string) string {
+	var conds []string
+	for _, c := range conflict {
+		q := m.quoteIdent(c)
+		conds = append(conds, "target."+q+"=source."+q)
+	}
+	return " ON " + strings.Join(conds, " AND ")
+}
+
+// mergeInsert builds "WHEN NOT MATCHED THEN INSERT (c1,c2) VALUES (source.c1,source.c2)".
+func (m *Model) mergeInsert(cols []string) string {
+	quoted := make([]string, len(cols))
+	src := make([]string, len(cols))
+	for i, c := range cols {
+		q := m.quoteIdent(c)
+		quoted[i] = q
+		src[i] = "source." + q
+	}
+	return " WHEN NOT MATCHED THEN INSERT (" + strings.Join(quoted, ",") + ") VALUES (" + strings.Join(src, ",") + ")"
+}
+
+// mergeUpdate builds "WHEN MATCHED THEN UPDATE SET u1=source.u1,…".
+func (m *Model) mergeUpdate(update []string) string {
+	set := make([]string, len(update))
+	for i, c := range update {
+		q := m.quoteIdent(c)
+		set[i] = q + "=source." + q
+	}
+	return " WHEN MATCHED THEN UPDATE SET " + strings.Join(set, ",")
+}
+
+// mergeUpsert builds a full MERGE that updates on conflict and inserts when the
+// key is absent — SQL Server's counterpart of ON DUPLICATE KEY UPDATE.
+//
+//	WITH (HOLDLOCK) is required to keep the statement race-free: without it two
+//	concurrent MERGEs can both decide "not matched" and one fails on the key.
+//	See UpsertContext for the caller-facing caveats.
+func (m *Model) mergeUpsert(p *ph, cols []string, conflict []string, update []string, rows int) string {
+	return "MERGE INTO " + m.quoteIdent(m.tableName) + " WITH (HOLDLOCK) AS target" +
+		m.mergeSource(p, cols, rows) +
+		m.mergeOn(conflict) +
+		m.mergeUpdate(update) +
+		m.mergeInsert(cols)
+}
+
+// mergeInsertIgnore builds a MERGE that inserts only when the key is absent and
+// leaves existing rows untouched — SQL Server has no INSERT IGNORE, so MERGE
+// with a single WHEN NOT MATCHED clause is the closest native spelling.
+func (m *Model) mergeInsertIgnore(p *ph, cols []string, conflict []string, rows int) string {
+	return "MERGE INTO " + m.quoteIdent(m.tableName) + " WITH (HOLDLOCK) AS target" +
+		m.mergeSource(p, cols, rows) +
+		m.mergeOn(conflict) +
+		m.mergeInsert(cols)
+}
+
 // existsQuery builds "SELECT 1 FROM t [WHERE …] LIMIT 1", used by Exists to
 // test whether at least one row matches.
 //
@@ -259,9 +346,12 @@ func (m *Model) setList(update []string, src string) string {
 // reporting whether it arrives needs no value conversion, and the database
 // still stops at the first match. The caller ignores the "1" value entirely.
 //
-// SQL Server spells the row bound TOP 1 rather than LIMIT 1; for that driver
-// run an explicit statement through db.ExecContext instead.
+// SQL Server spells the row bound TOP 1 rather than LIMIT 1.
 func (m *Model) existsQuery(p *ph, cond string) string {
+	if m.dialect.Kind == KindSQLServer {
+		return "SELECT TOP 1 1 FROM " + m.quoteIdent(m.tableName) +
+			whereClause(m.renderCond(p, cond))
+	}
 	return "SELECT 1 FROM " + m.quoteIdent(m.tableName) +
 		whereClause(m.renderCond(p, cond)) + " LIMIT 1"
 }

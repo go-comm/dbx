@@ -15,6 +15,24 @@ const (
 	KindPostgres
 	// KindSQLite targets SQLite.
 	KindSQLite
+	// KindSQLServer targets Microsoft SQL Server (T-SQL). Its upsert and
+	// insert-ignore use MERGE rather than an INSERT suffix; see UpsertContext.
+	KindSQLServer
+)
+
+// PlaceholderStyle selects the token ph.next emits for each bound argument.
+// Most drivers take a positional ?; PostgreSQL counts $1,$2,…; SQL Server
+// names them @p1,@p2,… (the go-mssqldb driver binds positional arguments to
+// those names).
+type PlaceholderStyle int
+
+const (
+	// PlaceholderQ is a plain ?, the MySQL/SQLite form and the zero value.
+	PlaceholderQ PlaceholderStyle = iota
+	// PlaceholderDollar is $1,$2,…, the PostgreSQL form.
+	PlaceholderDollar
+	// PlaceholderAt is @p1,@p2,…, the SQL Server form.
+	PlaceholderAt
 )
 
 // DialectConfig bundles everything a model needs to build statements for one
@@ -30,17 +48,18 @@ const (
 // was handed its own config through the Dialect option keeps that config
 // regardless of the package default.
 type DialectConfig struct {
-	Kind     DialectKind
-	Left     byte // left quote, 0 disables quoting
-	Right    byte // right quote
-	Numbered bool // true -> $1,$2 ; false -> ?,?
+	Kind        DialectKind
+	Left        byte // left quote, 0 disables quoting
+	Right       byte // right quote
+	Placeholder PlaceholderStyle
 }
 
-// The three built-in dialects.
+// The built-in dialects.
 var (
-	DialectMySQL    = DialectConfig{Kind: KindMySQL, Left: '`', Right: '`'}
-	DialectPostgres = DialectConfig{Kind: KindPostgres, Left: '"', Right: '"', Numbered: true}
-	DialectSQLite   = DialectConfig{Kind: KindSQLite, Left: '`', Right: '`'}
+	DialectMySQL     = DialectConfig{Kind: KindMySQL, Left: '`', Right: '`', Placeholder: PlaceholderQ}
+	DialectPostgres  = DialectConfig{Kind: KindPostgres, Left: '"', Right: '"', Placeholder: PlaceholderDollar}
+	DialectSQLite    = DialectConfig{Kind: KindSQLite, Left: '`', Right: '`', Placeholder: PlaceholderQ}
+	DialectSQLServer = DialectConfig{Kind: KindSQLServer, Left: '[', Right: ']', Placeholder: PlaceholderAt}
 )
 
 // current is the package-wide active dialect. It is a copy so a caller can

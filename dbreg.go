@@ -152,6 +152,7 @@ const (
 	styleMySQL
 	stylePostgres
 	styleSQLite
+	styleSQLServer
 )
 
 // styleForDriver maps a driver name to the DSN syntax it expects. The spelling
@@ -166,6 +167,8 @@ func styleForDriver(driver string) dsnStyle {
 		return stylePostgres
 	case "sqlite3", "sqlite":
 		return styleSQLite
+	case "sqlserver", "mssql":
+		return styleSQLServer
 	}
 	return styleUnknown
 }
@@ -177,6 +180,8 @@ func (s dsnStyle) defaultPort() string {
 		return "3306"
 	case stylePostgres:
 		return "5432"
+	case styleSQLServer:
+		return "1433"
 	}
 	return ""
 }
@@ -189,6 +194,7 @@ func (s dsnStyle) defaultPort() string {
 //	mysql     [user[:pass]@][tcp(host:port)|unix(socket)]/dbname[?k=v&…]
 //	postgres  host='…' port=… user='…' password='…' dbname='…' [k='v' …]
 //	sqlite    /path/to.db[?k=v&…]        (an empty DBName means :memory:)
+//	sqlserver sqlserver://user:pass@host:port?database=…&k=v…
 //
 // A driver name the package does not recognise has no syntax to write, so
 // BuildDSN reports an error unless DSN is already set. The keyword/value form
@@ -207,6 +213,8 @@ func (c DBConfig) BuildDSN() (string, error) {
 		return c.postgresDSN(), nil
 	case styleSQLite:
 		return c.sqliteDSN(), nil
+	case styleSQLServer:
+		return c.sqlServerDSN(), nil
 	}
 	return "", errorf("dbx: driver %q has no known DSN syntax; set DBConfig.DSN to supply the connection string yourself", c.Driver)
 }
@@ -296,6 +304,52 @@ func (c DBConfig) sqliteDSN() string {
 	}
 	b.WriteString(path)
 	c.appendQueryParams(&b)
+	return b.String()
+}
+
+// sqlServerDSN writes the URL form go-mssqldb expects:
+//
+//	sqlserver://user:pass@host:port?database=dbname&param=value
+//
+// The driver accepts both this URL form and the older ADO-style key=value
+// string; the URL form is used here because it percent-encodes credentials and
+// parameters without the quoting a key=value string needs. An empty DBName
+// leaves the database to the server default; an empty Host becomes localhost.
+func (c DBConfig) sqlServerDSN() string {
+	var b strings.Builder
+
+	b.WriteString("sqlserver://")
+	if c.Username != "" || c.Password != "" {
+		b.WriteString(url.QueryEscape(c.Username))
+		if c.Password != "" {
+			b.WriteByte(':')
+			b.WriteString(url.QueryEscape(c.Password))
+		}
+		b.WriteByte('@')
+	}
+
+	host := c.Host
+	if host == "" {
+		host = "localhost"
+	}
+	b.WriteString(host)
+	if c.Port != 0 {
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(c.Port))
+	}
+
+	var params []string
+	if c.DBName != "" {
+		params = append(params, "database="+url.QueryEscape(c.DBName))
+	}
+	for _, key := range sortedKeys(c.Params) {
+		params = append(params, url.QueryEscape(key)+"="+url.QueryEscape(c.Params[key]))
+	}
+	if len(params) > 0 {
+		b.WriteByte('?')
+		b.WriteString(strings.Join(params, "&"))
+	}
+
 	return b.String()
 }
 

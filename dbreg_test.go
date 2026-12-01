@@ -485,6 +485,26 @@ func TestBuildDSN(t *testing.T) {
 			want:  "app.db?_journal_mode=WAL",
 		},
 		{
+			label: "sqlserver full",
+			cfg:   DBConfig{Driver: "sqlserver", Host: "10.0.0.7", Port: 1434, Username: "app", Password: "s3cret", DBName: "orders"},
+			want:  "sqlserver://app:s3cret@10.0.0.7:1434?database=orders",
+		},
+		{
+			label: "sqlserver default port and localhost",
+			cfg:   DBConfig{Driver: "mssql", Username: "sa", Password: "pw", DBName: "d"},
+			want:  "sqlserver://sa:pw@localhost?database=d",
+		},
+		{
+			label: "sqlserver params sorted after database",
+			cfg:   DBConfig{Driver: "sqlserver", Host: "h", Username: "u", Password: "p", DBName: "d", Params: map[string]string{"encrypt": "disable", "appname": "dbx"}},
+			want:  "sqlserver://u:p@h?database=d&appname=dbx&encrypt=disable",
+		},
+		{
+			label: "sqlserver escapes credentials",
+			cfg:   DBConfig{Driver: "sqlserver", Host: "h", Username: "u@x", Password: "p:a/b", DBName: "d"},
+			want:  "sqlserver://u%40x:p%3Aa%2Fb@h?database=d",
+		},
+		{
 			label: "explicit dsn wins",
 			cfg:   DBConfig{Driver: "mysql", DSN: "user@tcp(custom:1234)/db", Host: "ignored", DBName: "ignored"},
 			want:  "user@tcp(custom:1234)/db",

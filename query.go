@@ -59,7 +59,7 @@ func (m *Model) GetContext(ctx context.Context, db DB, dest interface{}, selectC
 	if err != nil {
 		return err
 	}
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.selectQuery(p, selectClause, cond)
 	full := append(cloneArgs(args), pkArgs...)
 
@@ -119,7 +119,7 @@ func (m *Model) resolveGetCond(di *destInfo, sv reflect.Value, whereClause strin
 //
 // Semantics of selectClause / whereClause match GetContext.
 func (m *Model) ListContext(ctx context.Context, db DB, dest interface{}, selectClause, whereClause string, args ...interface{}) (err error) {
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.selectQuery(p, selectClause, whereClause)
 
 	timer := startTimer()
@@ -143,7 +143,7 @@ func (m *Model) ListContext(ctx context.Context, db DB, dest interface{}, select
 // generated statement is "SELECT 1 FROM t WHERE … LIMIT 1"; see existsQuery
 // for why it is not the scalar EXISTS form.
 func (m *Model) Exists(ctx context.Context, db DB, whereClause string, args ...interface{}) (ok bool, err error) {
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.existsQuery(p, whereClause)
 
 	timer := startTimer()
@@ -166,7 +166,7 @@ func (m *Model) Exists(ctx context.Context, db DB, whereClause string, args ...i
 
 // CountContext returns the number of rows matching the condition.
 func (m *Model) CountContext(ctx context.Context, db DB, whereClause string, args ...interface{}) (n int64, err error) {
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.countQuery(p, whereClause)
 
 	timer := startTimer()
@@ -210,7 +210,7 @@ func (m *Model) InsertContext(ctx context.Context, db DB, values ...interface{})
 	if err != nil {
 		return nil, err
 	}
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.insertSQL(p, cols, len(structs), false)
 	timer := startTimer()
 	res, err := db.ExecContext(ctx, query, args...)
@@ -227,6 +227,8 @@ func (m *Model) InsertContext(ctx context.Context, db DB, values ...interface{})
 //	MySQL    INSERT IGNORE INTO t (c1,c2) VALUES ...
 //	SQLite   INSERT OR IGNORE INTO t (c1,c2) VALUES ...
 //	Postgres INSERT INTO t (c1,c2) VALUES ... ON CONFLICT DO NOTHING
+//	SQLServer MERGE INTO t USING (VALUES ...) AS source ON target.pk=source.pk
+//	         WHEN NOT MATCHED THEN INSERT ...   (needs a primary key)
 //
 // It returns the same sql.Result as InsertContext; RowsAffected reports how
 // many rows were actually inserted (skipped rows do not count). The
@@ -241,8 +243,22 @@ func (m *Model) InsertIgnoreContext(ctx context.Context, db DB, values ...interf
 	if err != nil {
 		return nil, err
 	}
-	p := &ph{numbered: m.dialect.Numbered}
-	query := m.insertSQL(p, cols, len(structs), true)
+
+	query := ""
+	if m.dialect.Kind == KindSQLServer {
+		// MERGE needs a conflict target to decide what "already exists" means.
+		pk := m.PrimaryKey()
+		if pk == "" {
+			return nil, errorf("dbx: InsertIgnoreContext on %s: SQL Server needs a primary key to detect duplicates", m.typ.Name())
+		}
+		if !hasColumn(cols, pk) {
+			return nil, errorf("dbx: InsertIgnoreContext on %s: primary key %q is not among the inserted columns (%s)", m.typ.Name(), pk, strings.Join(cols, ","))
+		}
+		query = m.mergeInsertIgnore(m.ph(), cols, []string{pk}, len(structs))
+	} else {
+		query = m.insertSQL(m.ph(), cols, len(structs), true)
+	}
+
 	timer := startTimer()
 	res, err := db.ExecContext(ctx, query, args...)
 	timer.finish(query, args, err)
@@ -255,9 +271,9 @@ func (m *Model) InsertIgnoreContext(ctx context.Context, db DB, values ...interf
 // UpsertOpts controls the "insert or update" behaviour.
 type UpsertOpts struct {
 	// Conflict lists the columns that form the unique key. When empty, the
-	// model's primary key is used. PostgreSQL and SQLite require a conflict
-	// target; MySQL ignores this field because its ON DUPLICATE KEY clause
-	// reacts to any unique index.
+	// model's primary key is used. PostgreSQL, SQLite and SQL Server require a
+	// conflict target; MySQL ignores this field because its ON DUPLICATE KEY
+	// clause reacts to any unique index.
 	Conflict []string
 
 	// Update lists the columns to overwrite when the row already exists.
@@ -278,17 +294,21 @@ type UpsertOpts struct {
 //	    dbx.UpsertOpts{Conflict: []string{"username"}, Update: []string{"status", "updated_at"}},
 //	    u)
 //
-// Three caveats:
-//  1. PostgreSQL and SQLite require a conflict target that matches a unique
-//     index. If the model has no primary key and Conflict is not provided, an
-//     error is returned. MySQL ignores Conflict entirely (its ON DUPLICATE KEY
-//     fires on any unique key).
+// Caveats:
+//  1. PostgreSQL, SQLite and SQL Server require a conflict target that matches
+//     a unique index. If the model has no primary key and Conflict is not
+//     provided, an error is returned. MySQL ignores Conflict entirely (its ON
+//     DUPLICATE KEY fires on any unique key).
 //  2. Update columns must be a subset of the INSERT columns — only columns
 //     actually provided can be refreshed. If an Update column is omitted from
 //     the insert (e.g. omitempty + zero), the call errors.
 //  3. PostgreSQL's ON CONFLICT DO UPDATE errors if two rows in the same
 //     statement would conflict on the same key ("command cannot affect row a
 //     second time"). MySQL and SQLite do not have this restriction.
+//  4. SQL Server emits a MERGE ... WITH (HOLDLOCK) statement (its native
+//     upsert); MERGE without HOLDLOCK is racy under concurrency, so the hint is
+//     always included. A multi-row MERGE matches each source row independently,
+//     so it has no PostgreSQL-style duplicate-key-in-one-statement error.
 func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, values ...interface{}) (sql.Result, error) {
 	if len(values) > maxInsertRows {
 		return nil, errorf("dbx: UpsertContext on %s: %d records exceeds the maximum of %d per call", m.typ.Name(), len(values), maxInsertRows)
@@ -302,8 +322,8 @@ func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, value
 	if len(conflict) == 0 {
 		pk := m.PrimaryKey()
 		if pk == "" {
-			if m.dialect.Kind == KindPostgres || m.dialect.Kind == KindSQLite {
-				return nil, errorf("dbx: UpsertContext on %s: no primary key and Conflict not specified — required for PostgreSQL/SQLite", m.typ.Name())
+			if m.dialect.Kind == KindPostgres || m.dialect.Kind == KindSQLite || m.dialect.Kind == KindSQLServer {
+				return nil, errorf("dbx: UpsertContext on %s: no primary key and Conflict not specified — required for PostgreSQL/SQLite/SQL Server", m.typ.Name())
 			}
 			// MySQL: no conflict target needed; ODKU will fire on any unique key.
 			// conflict stays empty; upsertClause will handle it.
@@ -350,8 +370,12 @@ func (m *Model) UpsertContext(ctx context.Context, db DB, opts UpsertOpts, value
 		}
 	}
 
-	p := &ph{numbered: m.dialect.Numbered}
-	query := m.insertSQL(p, cols, len(structs), false) + m.upsertClause(conflict, update)
+	query := ""
+	if m.dialect.Kind == KindSQLServer {
+		query = m.mergeUpsert(m.ph(), cols, conflict, update, len(structs))
+	} else {
+		query = m.insertSQL(m.ph(), cols, len(structs), false) + m.upsertClause(conflict, update)
+	}
 
 	timer := startTimer()
 	res, err := db.ExecContext(ctx, query, args...)
@@ -440,7 +464,7 @@ func (m *Model) UpdateContext(ctx context.Context, db DB, value interface{}, whe
 	if err != nil {
 		return 0, err
 	}
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.updateQueryWith(p, cols, cond)
 	full := append(setArgs, args...)
 	full = append(full, whereArgs(m, sv, whereClause)...)
@@ -461,7 +485,7 @@ func (m *Model) DeleteContext(ctx context.Context, db DB, whereClause string, ar
 	if normalizeCond(whereClause) == "" {
 		return 0, errorf("dbx: DeleteContext refuses an empty condition on %s: pass a WHERE clause", m.tableName)
 	}
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.deleteQuery(p, whereClause)
 
 	timer := startTimer()
@@ -490,7 +514,7 @@ func (m *Model) DeleteByPK(ctx context.Context, db DB, value interface{}) (int64
 	if fv.IsZero() {
 		return 0, errorf("dbx: DeleteByPK on %s: primary key %q is empty", m.typ.Name(), f.column)
 	}
-	p := &ph{numbered: m.dialect.Numbered}
+	p := m.ph()
 	query := m.deleteQuery(p, m.quoteIdent(f.column)+"="+p.next())
 	pkArg := []interface{}{fv.Interface()}
 

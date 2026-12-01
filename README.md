@@ -24,13 +24,14 @@ require github.com/go-comm/dbx v0.0.0
 
 ## 驱动
 
-dbx 不内置任何驱动：驱动由调用方引入并注册（`database/sql` 的约定），`DBConfig.Driver` 填的正是注册名。常用三种：
+dbx 不内置任何驱动：驱动由调用方引入并注册（`database/sql` 的约定），`DBConfig.Driver` 填的正是注册名。常用四种：
 
 | 数据库 | Driver 名 | blank import |
 |---|---|---|
 | MySQL | `mysql` | `github.com/go-sql-driver/mysql` |
 | PostgreSQL | `postgres`（`postgresql`、`pgx` 亦可） | `github.com/lib/pq` 或 `github.com/jackc/pgx/v5/stdlib` |
 | SQLite | `sqlite3`（`sqlite` 亦可） | `github.com/mattn/go-sqlite3`（CGO）或 `modernc.org/sqlite`（纯 Go） |
+| SQL Server | `sqlserver`（`mssql` 亦可） | `github.com/microsoft/go-mssqldb` |
 
 ```go
 import (
@@ -40,7 +41,7 @@ import (
 )
 ```
 
-驱动名匹配不区分大小写。库能识别上表三个驱动的 DSN 语法并按地址字段自动拼装（`Host`/`Port`/`Username`/`Password`/`DBName`/`Params`，见"多数据库注册表"一节）；其他驱动直接手填 `DSN`。
+驱动名匹配不区分大小写。库能识别上表四个驱动的 DSN 语法并按地址字段自动拼装（`Host`/`Port`/`Username`/`Password`/`DBName`/`Params`，见"多数据库注册表"一节）；其他驱动直接手填 `DSN`。
 
 ## 快速开始
 
@@ -127,13 +128,14 @@ func init() {
 }
 ```
 
-内置三种方言，分别决定引号风格与占位符：
+内置四种方言，分别决定引号风格与占位符：
 
 | 方言 | Kind | 引号 | 占位符 |
 |------|------|------|--------|
 | `DialectMySQL` | `KindMySQL` | 反引号 | `?` |
 | `DialectPostgres` | `KindPostgres` | 双引号 | `$1` |
 | `DialectSQLite` | `KindSQLite` | 反引号 | `?` |
+| `DialectSQLServer` | `KindSQLServer` | 方括号 | `@p1` |
 
 自定义方言是一个普通结构体值，无需注册：
 
@@ -141,13 +143,14 @@ func init() {
 dbx.SetDialect(dbx.DialectConfig{Kind: dbx.KindPostgres, Left: '[', Right: ']'})
 ```
 
-未调用 `SetDialect` 时默认按 `KindMySQL` 处理语句分支、`?` 占位符、无标识符引号。编号方言下，用户传入 condition 中的 `?` 会从已发出列数之后自动重编号，引号字面量内的 `?` 不受影响。
+未调用 `SetDialect` 时默认按 `KindMySQL` 处理语句分支、`?` 占位符、无标识符引号。编号方言下（`$1`、`@p1`），用户传入 condition 中的 `?` 会从已发出列数之后自动重编号，引号字面量内的 `?` 不受影响。
 
 `SetDialect` 只是默认值。需要同一进程同时接几种数据库时，给模型单独指定方言，它不受后续 `SetDialect` 影响：
 
 ```go
-orders := dbx.MustModel(new(Order))                                  // 跟随全局默认
-audit  := dbx.MustModel(new(AuditLog), dbx.Dialect(dbx.DialectSQLite)) // 自带方言
+orders := dbx.MustModel(new(Order))                                          // 跟随全局默认
+audit  := dbx.MustModel(new(AuditLog), dbx.Dialect(dbx.DialectSQLite))      // 自带方言
+mssql  := dbx.MustModel(new(OrderItem), dbx.Dialect(dbx.DialectSQLServer))  // 方括号 + @p1
 ```
 
 ### 多数据库注册表
