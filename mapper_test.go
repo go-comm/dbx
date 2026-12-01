@@ -35,3 +35,63 @@ func TestToSnake(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildFields_TagPaths pins the tag pipeline of buildFields: one tag read
+// and one parse per field, then the skip / flatten / map decisions that follow.
+func TestBuildFields_TagPaths(t *testing.T) {
+	type Base struct {
+		ID   string `db:"id"`
+		Note string `db:"note"`
+	}
+	type inner struct {
+		Inner string `db:"inner"`
+	}
+	type privCol int
+
+	type embedFlat struct{ Base } // untagged value embed: flattened in place
+	type namedEmbed struct {
+		Base `db:"base"` // tag names it: exported embed becomes one column
+	}
+	type droppedEmbed struct {
+		Base  `db:"-"` // the whole embed is skipped
+		Extra string
+	}
+	type taggedInner struct {
+		inner `db:"inner_col"` // unexported embed: flattened, never one column
+	}
+	type optionsOnly struct {
+		inner `db:",omitempty"` // options without a name still leave the embed unnamed
+	}
+	type unexportedField struct {
+		ID   string
+		priv string // named unexported field: skipped
+	}
+	type unexportedEmbed struct {
+		privCol // unexported non-struct embed: skipped
+		Extra   string
+	}
+
+	cases := []struct {
+		name  string
+		model interface{}
+		want  []string
+	}{
+		{"untagged embed flattened", new(embedFlat), []string{"id", "note"}},
+		{"named embed is one column", new(namedEmbed), []string{"base"}},
+		{"db:\"-\" drops the embed", new(droppedEmbed), []string{"extra"}},
+		{"tagged unexported embed flattens", new(taggedInner), []string{"inner"}},
+		{"options-only tag still flattens", new(optionsOnly), []string{"inner"}},
+		{"unexported named field skipped", new(unexportedField), []string{"id"}},
+		{"unexported non-struct embed skipped", new(unexportedEmbed), []string{"extra"}},
+	}
+	for _, c := range cases {
+		m, err := NewModel(c.model)
+		if err != nil {
+			t.Errorf("%s: NewModel: %v", c.name, err)
+			continue
+		}
+		if got := m.Columns(); !equalStrSlice(got, c.want) {
+			t.Errorf("%s: Columns() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

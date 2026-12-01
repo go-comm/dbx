@@ -4,6 +4,9 @@
 bin/
 dist/
 
+# Agent / scratch work
+.temp/
+
 # Coverage
 coverage.out
 coverage.html

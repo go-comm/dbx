@@ -59,8 +59,8 @@ type field struct {
 	isPK     bool   // declared with tag ",primary"
 }
 
-// parseTag splits a db tag into the column name and its option list.
-// Go 1.16 has no strings.Cut, so SplitN is used deliberately.
+// parseTag splits a db tag into the column name and its option list. Both
+// halves are comma-separated, so one Split covers the whole tag.
 func parseTag(tag string) (name string, opts []string) {
 	parts := strings.Split(tag, ",")
 	return strings.TrimSpace(parts[0]), parts[1:]
@@ -88,70 +88,54 @@ func buildFields(t reflect.Type, prefix []int, depth int, out *[]field) error {
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		idx := appendIndex(prefix, i)
+		tag := sf.Tag.Get("db")
 
-		if !sf.Anonymous {
-			// A named unexported field is not settable through reflect.
-			if sf.PkgPath != "" {
-				continue
-			}
-			f, ok, err := mapField(sf, idx, depth)
-			if err != nil {
-				return err
-			}
-			if ok {
-				*out = append(*out, f)
-			}
-			continue
-		}
-
-		// Anonymous (embedded) field.
+		// One deref feeds both the embedded *struct refusal and the flatten
+		// decision. The refusal outranks db:"-": a nil pointer has no
+		// addressable leaf field to scan into, whatever the tag claims.
 		ft := sf.Type
 		deref := ft
 		for deref.Kind() == reflect.Ptr {
 			deref = deref.Elem()
 		}
-		if deref.Kind() == reflect.Struct && ft.Kind() == reflect.Ptr {
+		if sf.Anonymous && deref.Kind() == reflect.Struct && ft.Kind() == reflect.Ptr {
 			return errorf("dbx: embedded pointer struct %s.%s is not supported, use an embedded value", t.Name(), sf.Name)
 		}
-		if sf.Tag.Get("db") == "-" {
+		if tag == "-" {
 			continue
 		}
-		name, _ := parseTag(sf.Tag.Get("db"))
-		// Flatten a value struct embed that is not explicitly named a column.
-		// An unexported embedded struct cannot be a single column (its own
-		// value is not settable), so it is always flattened.
-		if deref.Kind() == reflect.Struct && !(sf.PkgPath == "" && name != "") {
+		// One parse per field answers both remaining questions: whether a
+		// struct embed is named as a single column, and what that column is
+		// called. An unexported struct embed is always flattened — its own
+		// value is not settable, only its exported leaves are.
+		name, opts := parseTag(tag)
+		if sf.Anonymous && deref.Kind() == reflect.Struct && (sf.PkgPath != "" || name == "") {
 			if err := buildFields(deref, idx, depth+1, out); err != nil {
 				return err
 			}
 			continue
 		}
+		// A named unexported field, and an unexported non-struct embed, are
+		// not settable through reflect.
 		if sf.PkgPath != "" {
-			continue // unexported non-struct embed, not settable
+			continue
 		}
-		f, ok, err := mapField(sf, idx, depth)
+		f, err := mapField(sf, name, opts, idx, depth)
 		if err != nil {
 			return err
 		}
-		if ok {
-			*out = append(*out, f)
-		}
+		*out = append(*out, f)
 	}
 	return nil
 }
 
-// mapField turns a single struct field into a column, honouring the db tag.
-// ok is false when the field is explicitly skipped with `db:"-"`.
-func mapField(sf reflect.StructField, index []int, depth int) (f field, ok bool, err error) {
-	tag := sf.Tag.Get("db")
-	if tag == "-" {
-		return field{}, false, nil
-	}
-	name, opts := parseTag(tag)
+// mapField turns one struct field and its already-parsed db tag into a
+// column. An empty name falls back to the snake_cased Go field name.
+func mapField(sf reflect.StructField, name string, opts []string, index []int, depth int) (field, error) {
 	if name == "" {
 		name = ToSnake(sf.Name)
 	}
-	f = field{goName: sf.Name, column: name, index: index, depth: depth}
+	f := field{goName: sf.Name, column: name, index: index, depth: depth}
 	for _, o := range opts {
 		switch strings.TrimSpace(strings.ToLower(o)) {
 		case "":
@@ -162,10 +146,10 @@ func mapField(sf reflect.StructField, index []int, depth int) (f field, ok bool,
 		case "primary", "pk":
 			f.isPK = true
 		default:
-			return field{}, false, errorf("dbx: unknown db tag option %q on field %s", o, sf.Name)
+			return field{}, errorf("dbx: unknown db tag option %q on field %s", o, sf.Name)
 		}
 	}
-	return f, true, nil
+	return f, nil
 }
 
 // resolveFields collapses duplicate columns: a field declared on the model
