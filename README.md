@@ -94,6 +94,14 @@ var id int64
 err = dbx.QueryRowContext(ctx, db, &id,
     "INSERT INTO t_user (username) VALUES ($1) RETURNING id", "bob")
 
+// 部分更新：只写点名的列。显式列即使带 omitempty 且为零值也照写，
+// 因此它是"清空某字段"的正确入口；主键与 readonly 列会被拒绝而非静默跳过
+n, err := UserModel.UpdateColumnsContext(ctx, db, &u, []string{"password"})
+
+// 条目写成 列名=表达式 时，右侧原样拼进 SET（表达式内不能有 ?，绑定值走普通列或 WHERE）
+n, err = UserModel.UpdateColumnsContext(ctx, db, &u,
+    []string{"username", "version=version+1"}, "id=?", 42)
+
 // upsert：冲突时更新可写列
 res, err := UserModel.UpsertContext(ctx, db, dbx.UpsertOpts{}, u)
 

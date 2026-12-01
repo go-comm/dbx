@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -734,6 +735,166 @@ func TestUpdateContext_OmitemptySkipsZero(t *testing.T) {
 	}
 	if len(st.lastArgs()) != 2 {
 		t.Errorf("args = %v, want 2", st.lastArgs())
+	}
+}
+
+func TestUpdateColumnsContext_ByPK(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.Affected = 1
+	m := MustModel(new(userModel))
+	u := userModel{ID: "42", Username: "newname"}
+	n, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username"}, "")
+	if err != nil {
+		t.Fatalf("UpdateColumnsContext error: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("affected = %d, want 1", n)
+	}
+	want := "UPDATE t_user SET username=? WHERE id=?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	if len(st.lastArgs()) != 2 || st.lastArgs()[0] != driver.Value("newname") || st.lastArgs()[1] != driver.Value("42") {
+		t.Errorf("args = %v", st.lastArgs())
+	}
+}
+
+// TestUpdateColumnsContext_ZeroValueWritten is the point of the method: an
+// explicitly listed omitempty column is written even when it is zero, while
+// UpdateContext would skip it.
+func TestUpdateColumnsContext_ZeroValueWritten(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.Affected = 1
+	m := MustModel(new(embeddedModel))
+	u := embeddedModel{baseFields: baseFields{ID: "42"}, Username: "keep", Token: ""}
+	if _, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"token"}, ""); err != nil {
+		t.Fatalf("UpdateColumnsContext error: %v", err)
+	}
+	want := "UPDATE embedded_model SET token=? WHERE id=?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	if len(st.lastArgs()) != 2 || st.lastArgs()[0] != driver.Value("") {
+		t.Errorf("args = %v, want [\"\" 42]", st.lastArgs())
+	}
+}
+
+func TestUpdateColumnsContext_CustomWhere(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.Affected = 2
+	m := MustModel(new(userModel))
+	u := userModel{ID: "ignored", Username: "anon"}
+	n, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username"}, "username<>?", "bob")
+	if err != nil {
+		t.Fatalf("UpdateColumnsContext error: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("affected = %d, want 2", n)
+	}
+	want := "UPDATE t_user SET username=? WHERE username<>?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	// SET value first, then the caller's args; the primary key is not appended.
+	if len(st.lastArgs()) != 2 || st.lastArgs()[0] != driver.Value("anon") || st.lastArgs()[1] != driver.Value("bob") {
+		t.Errorf("args = %v", st.lastArgs())
+	}
+}
+
+// TestUpdateColumnsContext_NumberedPlaceholders pins the SET-then-WHERE arg
+// order for numbered dialects.
+func TestUpdateColumnsContext_NumberedPlaceholders(t *testing.T) {
+	prev := current
+	SetDialect(DialectPostgres)
+	t.Cleanup(func() { current = prev })
+
+	db, st := newFakeDB(t)
+	st.Affected = 1
+	m := MustModel(new(userModel))
+	u := userModel{ID: "42", Username: "bob"}
+	if _, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username"}, ""); err != nil {
+		t.Fatalf("UpdateColumnsContext PG error: %v", err)
+	}
+	want := `UPDATE "t_user" SET "username"=$1 WHERE "id"=$2`
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+}
+
+// TestUpdateColumnsContext_SQLExpression checks the column=expression form:
+// the right-hand side is verbatim SET text and contributes no argument.
+func TestUpdateColumnsContext_SQLExpression(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.Affected = 1
+	m := MustModel(new(userModel))
+	u := userModel{ID: "42", Username: "ignored"}
+	n, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username=concat('a',username)"}, "")
+	if err != nil {
+		t.Fatalf("UpdateColumnsContext expression error: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("affected = %d, want 1", n)
+	}
+	want := "UPDATE t_user SET username=concat('a',username) WHERE id=?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	// Only the WHERE value is bound; the expression needs no argument.
+	if len(st.lastArgs()) != 1 || st.lastArgs()[0] != driver.Value("42") {
+		t.Errorf("args = %v, want [42]", st.lastArgs())
+	}
+}
+
+// TestUpdateColumnsContext_MixedColumnsAndExpression mixes plain columns
+// (value read from the record) with an expression in one statement.
+func TestUpdateColumnsContext_MixedColumnsAndExpression(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.Affected = 1
+	m := MustModel(new(embeddedModel))
+	u := embeddedModel{baseFields: baseFields{ID: "42"}, Username: "keep", Token: ""}
+	_, err := m.UpdateColumnsContext(context.Background(), db, &u, []string{"username", "token=length(token)"}, "")
+	if err != nil {
+		t.Fatalf("mixed error: %v", err)
+	}
+	want := "UPDATE embedded_model SET username=?,token=length(token) WHERE id=?"
+	if st.lastQuery() != want {
+		t.Errorf("query = %q, want %q", st.lastQuery(), want)
+	}
+	if len(st.lastArgs()) != 2 || st.lastArgs()[0] != driver.Value("keep") || st.lastArgs()[1] != driver.Value("42") {
+		t.Errorf("args = %v", st.lastArgs())
+	}
+}
+
+func TestUpdateColumnsContext_Rejects(t *testing.T) {
+	m := MustModel(new(embeddedModel))
+	u := embeddedModel{baseFields: baseFields{ID: "42"}}
+	db, _ := newFakeDB(t)
+
+	cases := []struct {
+		name    string
+		columns []string
+		wantMsg string
+	}{
+		{"empty", nil, "no columns specified"},
+		{"empty expression", []string{"username="}, "empty expression"},
+		{"placeholder in expression", []string{"username=username+?"}, "placeholder"},
+		{"expression on primary key", []string{"id=id+1"}, "primary key column"},
+		{"expression on read-only", []string{"created_at=now()"}, "read-only"},
+		{"unknown", []string{"nope"}, "unknown column"},
+		{"unknown in expression", []string{"nope=nope+1"}, "unknown column"},
+		{"primary key", []string{"id"}, "primary key column"},
+		{"read-only", []string{"created_at"}, "read-only"},
+		{"duplicate", []string{"username", "Username"}, "listed twice"},
+	}
+	for _, tc := range cases {
+		_, err := m.UpdateColumnsContext(context.Background(), db, &u, tc.columns, "")
+		if err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.wantMsg) {
+			t.Errorf("%s: error = %v, want it to mention %q", tc.name, err, tc.wantMsg)
+		}
 	}
 }
 

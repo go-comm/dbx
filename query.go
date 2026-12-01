@@ -478,6 +478,93 @@ func (m *Model) UpdateContext(ctx context.Context, db DB, value interface{}, whe
 	return affected(res)
 }
 
+// UpdateColumnsContext writes only the named columns of one record, bypassing
+// the omitempty rules: a column listed here is written even when its value is
+// zero, so the explicit list outweighs the tag. Use it for partial updates
+// that must clear a column:
+//
+//	model.UpdateColumnsContext(ctx, db, &u, []string{"password"})
+//
+// An entry containing "=" is a column/expression pair: the left-hand side names
+// the column, and the right-hand side is inserted into SET verbatim, so a
+// counter can be bumped in SQL without reading the record first. Such an
+// expression is raw SQL and cannot carry a "?" placeholder — bind its value
+// through a plain column or the WHERE clause instead:
+//
+//	model.UpdateColumnsContext(ctx, db, &u, []string{"username", "version=version+1"}, "id=?", 42)
+//	// UPDATE t_user SET username=?, version=version+1 WHERE id=?
+//
+// The primary key and read-only fields are refused on either form, as are
+// unknown and duplicate names. An empty condition targets the row by its
+// primary key value, exactly like UpdateContext.
+func (m *Model) UpdateColumnsContext(ctx context.Context, db DB, value interface{}, columns []string, where string, args ...interface{}) (int64, error) {
+	if len(columns) == 0 {
+		return 0, errorf("dbx: UpdateColumnsContext on %s: no columns specified", m.typ.Name())
+	}
+	sv, err := structValue(value, m)
+	if err != nil {
+		return 0, err
+	}
+
+	p := m.ph()
+	set := make([]string, 0, len(columns))
+	setArgs := make([]interface{}, 0, len(columns))
+	seen := make(map[string]bool, len(columns))
+	for _, entry := range columns {
+		col, expr := entry, ""
+		if eq := strings.Index(entry, "="); eq >= 0 {
+			col, expr = strings.TrimSpace(entry[:eq]), strings.TrimSpace(entry[eq+1:])
+			if expr == "" {
+				return 0, errorf("dbx: UpdateColumnsContext on %s: empty expression for column %q", m.typ.Name(), col)
+			}
+			if strings.ContainsRune(expr, '?') {
+				return 0, errorf("dbx: UpdateColumnsContext on %s: expression %q contains a placeholder; pass its value as a plain column or through the WHERE clause", m.typ.Name(), expr)
+			}
+		}
+		f, ok := m.fieldFor(col)
+		if !ok {
+			return 0, errorf("dbx: UpdateColumnsContext on %s: unknown column %q", m.typ.Name(), col)
+		}
+		if f.readOnly {
+			return 0, errorf("dbx: UpdateColumnsContext on %s: column %q is read-only", m.typ.Name(), col)
+		}
+		if strings.EqualFold(f.column, m.pk) {
+			return 0, errorf("dbx: UpdateColumnsContext on %s: primary key column %q cannot be updated", m.typ.Name(), col)
+		}
+		if seen[f.column] {
+			return 0, errorf("dbx: UpdateColumnsContext on %s: column %q listed twice", m.typ.Name(), col)
+		}
+		seen[f.column] = true
+
+		if expr != "" {
+			set = append(set, m.quoteIdent(f.column)+"="+expr)
+			continue
+		}
+		fv, ok := fieldByIndex(sv, f.index)
+		if !ok {
+			return 0, errorf("dbx: cannot read field %s of %s", f.goName, m.typ.Name())
+		}
+		set = append(set, m.quoteIdent(f.column)+"="+p.next())
+		setArgs = append(setArgs, fv.Interface())
+	}
+
+	cond, err := m.normalizeUpdateCond(sv, where)
+	if err != nil {
+		return 0, err
+	}
+	query := "UPDATE " + m.quoteIdent(m.tableName) + " SET " + strings.Join(set, ",") + whereClause(m.renderCond(p, cond))
+	full := append(setArgs, args...)
+	full = append(full, whereArgs(m, sv, where)...)
+
+	timer := startTimer()
+	res, err := db.ExecContext(ctx, query, full...)
+	timer.finish(query, full, err)
+	if err != nil {
+		return 0, wrapQuery(err, query)
+	}
+	return affected(res)
+}
+
 // DeleteContext removes the rows matching the condition. An empty condition
 // is refused on purpose: it would truncate the table. Run an explicit
 // statement through db.ExecContext if that is really what you want.

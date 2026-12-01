@@ -87,6 +87,21 @@
 // columns of a record. DeleteContext requires a condition, and refuses an empty
 // one so a stray variable cannot truncate a table; DeleteByPK targets one record.
 //
+// UpdateColumnsContext writes only the columns it is given, which is the way to
+// clear a field: an explicit column is written even when it is omitempty and
+// zero, where UpdateContext would skip it. An entry containing "=" is a
+// column/expression pair: the left side names the column and the right side is
+// inserted into SET verbatim, so a counter can be bumped in SQL without reading
+// the record first. Such an expression is raw SQL and cannot carry a "?"
+// placeholder — bind its value through a plain column or the WHERE clause. The
+// primary key and read-only fields are refused on either form, as are unknown
+// and duplicate names; an empty condition targets the record's primary key,
+// exactly as UpdateContext does.
+//
+//	n, err := UserModel.UpdateColumnsContext(ctx, db, &u, []string{"password"})
+//	_, err = UserModel.UpdateColumnsContext(ctx, db, &u,
+//	    []string{"username", "version=version+1"}, "id=?", 42)
+//
 //	res, err := UserModel.InsertContext(ctx, db, u1, u2)
 //	id, _ := res.LastInsertId()
 //

@@ -56,6 +56,12 @@ func UpdateContext(ctx context.Context, db DB, model *Model, value interface{}, 
 	return model.UpdateContext(ctx, db, value, whereClause, args...)
 }
 
+// UpdateColumnsContext writes only the named columns of a record. See
+// Model.UpdateColumnsContext.
+func UpdateColumnsContext(ctx context.Context, db DB, model *Model, value interface{}, columns []string, whereClause string, args ...interface{}) (int64, error) {
+	return model.UpdateColumnsContext(ctx, db, value, columns, whereClause, args...)
+}
+
 // DeleteContext removes matching rows. See Model.DeleteContext.
 func DeleteContext(ctx context.Context, db DB, model *Model, whereClause string, args ...interface{}) (int64, error) {
 	return model.DeleteContext(ctx, db, whereClause, args...)
