@@ -346,6 +346,43 @@
 // A production application usually installs its own callback instead (slog,
 // zap, or an async writer), since StdLogger logs synchronously to one stream.
 //
+// # Error classification
+//
+// Every driver error returned by a Model method is annotated with the statement
+// that produced it, and — when the driver error can be recognised — with one
+// of four sentinel errors:
+//
+//	ErrConstraint  duplicate key, NOT NULL, CHECK, or primary key conflict
+//	ErrForeignKey the referenced row does not exist
+//	ErrNoTable     the target table does not exist
+//	ErrDeadlock    deadlock or lock timeout, safe to retry
+//
+// Use errors.Is to branch on the category instead of matching the driver's
+// message text:
+//
+//	if err := UserModel.InsertContext(ctx, db, &u); err != nil {
+//	    if errors.Is(err, dbx.ErrConstraint) {
+//	        return nil // duplicate report, ignore
+//	    }
+//	    return err // alarm
+//	}
+//
+// The original driver error stays reachable in the chain, so errors.As into
+// the driver's own error type still works for finer distinctions:
+//
+//	var mysqlErr *mysql.MySQLError
+//	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+//	    // duplicate entry
+//	}
+//
+// Classification never imports a driver: it recognises the common drivers
+// through interface methods (Code(), SQLState()), exported fields (Number,
+// Code, ExtendedCode) and message text, in that order. An error that matches
+// none of them is returned without a sentinel, exactly as before.
+//
+// ErrNoRows is returned unwrapped by GetContext and the raw helpers, so
+// errors.Is(err, sql.ErrNoRows) keeps working as it always has.
+//
 // # Multiple databases
 //
 // Configure, Use, Drop and List manage several databases under names. They are

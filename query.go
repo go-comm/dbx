@@ -635,13 +635,4 @@ func affected(res sql.Result) (int64, error) {
 	return n, nil
 }
 
-// wrapQuery annotates a driver error with the statement that produced it,
-// which is the single most useful piece of context when debugging a model
-// mapping problem. It wraps with %w so errors.Is / errors.As still reach the
-// driver's own error type.
-func wrapQuery(err error, query string) error {
-	if err == nil {
-		return nil
-	}
-	return errorf("dbx: %w\n\tquery: %s", err, query)
-}
+// wrapQuery is defined in errors.go

@@ -242,6 +242,12 @@ func (m *Model) TableName() string { return m.tableName }
 // PrimaryKey returns the mapped primary key column, or "" when none is set.
 func (m *Model) PrimaryKey() string { return m.pk }
 
+// Dialect returns the dialect this model was built with. The returned value is
+// a copy, so mutating it does not change the model. Callers use it to branch
+// on dialect-specific SQL that the package does not build for them — e.g.
+// SQL Server's OFFSET/FETCH pagination.
+func (m *Model) Dialect() DialectConfig { return m.dialect }
+
 // Columns returns the column names of all mapped fields, in struct order.
 func (m *Model) Columns() []string {
 	out := make([]string, len(m.fields))

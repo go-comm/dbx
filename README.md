@@ -200,6 +200,41 @@ err := dbx.QueryRowContext(ctx, db.WriteDB(), &u,
 - **日志**：`dbx.SetLogger` 安装回调，收 SQL、参数、耗时、错误；`dbx.StdLogger(w)` 一行接入标准库 log
 - **Join**：自建 SQL 后把 `*sql.Rows` 交给 `dbx.ScanRows`/`ScanRow`，目标结构体只需有查询返回的列
 
+### 错误分类
+
+所有 Model 方法返回的驱动错误都会附带产生它的 SQL 语句，并在可识别时附加语义 sentinel：
+
+| sentinel | 含义 |
+|----------|------|
+| `ErrConstraint` | 唯一键冲突、NOT NULL、CHECK、主键冲突 |
+| `ErrForeignKey` | 外键引用的行不存在 |
+| `ErrNoTable` | 目标表不存在 |
+| `ErrDeadlock` | 死锁或锁超时，可重试 |
+
+用 `errors.Is` 按类别分支，无需匹配驱动文案：
+
+```go
+if err := UserModel.InsertContext(ctx, db, &u); err != nil {
+    if errors.Is(err, dbx.ErrConstraint) {
+        return nil // 重复上报，忽略
+    }
+    return err // 其他错误，报警
+}
+```
+
+驱动原始错误仍在链上，`errors.As` 可做更细的区分：
+
+```go
+var mysqlErr *mysql.MySQLError
+if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+    // duplicate entry
+}
+```
+
+分类不 import 任何驱动：依次尝试接口方法（`Code()`/`SQLState()`）、导出字段（`Number`/`Code`/`ExtendedCode`）、文本兜底。无法匹配的错误不带 sentinel，行为与旧版一致。
+
+`ErrNoRows` 由 `GetContext` 裸返回，`errors.Is(err, sql.ErrNoRows)` 不受影响。
+
 ## 设计约束
 
 - 纯标准库，无 CGO，兼容 Go 1.16
