@@ -15,9 +15,9 @@ type fakeCodeErr struct{ code int }
 func (e *fakeCodeErr) Error() string { return "fake code error" }
 func (e *fakeCodeErr) Code() int     { return e.code }
 
-// fakeMySQLErr simulates *mysql.MySQLError (Number field).
+// fakeMySQLErr simulates *mysql.MySQLError, whose Number is uint16.
 type fakeMySQLErr struct {
-	Number  int
+	Number  uint16
 	Message string
 }
 
@@ -40,6 +40,15 @@ func (e *fakeSQLiteErr) Error() string {
 	return "fake sqlite error"
 }
 
+// fakeMsgsqlErr simulates *mssql.Error (microsoft/go-mssqldb), whose Number
+// is int32.
+type fakeMsgsqlErr struct {
+	Number  int32
+	Message string
+}
+
+func (e *fakeMsgsqlErr) Error() string { return e.Message }
+
 // --- classifier unit tests ---
 
 func TestClassifyCode(t *testing.T) {
@@ -47,16 +56,34 @@ func TestClassifyCode(t *testing.T) {
 		code int
 		want error
 	}{
-		{1062, ErrConstraint},
+		// MySQL
+		{1062, ErrDuplicateKey},
+		{1586, ErrDuplicateKey},
+		{1048, ErrConstraint},
+		{3819, ErrConstraint},
+		{1451, ErrForeignKey},
 		{1452, ErrForeignKey},
 		{1146, ErrNoTable},
+		{1205, ErrDeadlock},
 		{1213, ErrDeadlock},
-		{19, ErrConstraint},
-		{2067, ErrConstraint},
+		// SQLite extended result codes
+		{1555, ErrDuplicateKey}, // PRIMARYKEY, not a lock
+		{2067, ErrDuplicateKey}, // UNIQUE
+		{2579, ErrDuplicateKey}, // ROWID
+		{19, ErrConstraint},     // generic CONSTRAINT
+		{275, ErrConstraint},    // CHECK
+		{1299, ErrConstraint},   // NOTNULL
+		{1811, ErrConstraint},   // TRIGGER (RAISE inside a trigger)
 		{787, ErrForeignKey},
 		{5, ErrDeadlock},
 		{6, ErrDeadlock},
-		{1555, ErrDeadlock},
+		{261, ErrDeadlock}, // BUSY_RECOVERY
+		{517, ErrDeadlock}, // BUSY_SNAPSHOT
+		// SQL Server
+		{2601, ErrDuplicateKey},
+		{2627, ErrDuplicateKey},
+		{515, ErrConstraint},
+		{208, ErrNoTable},
 		{9999, nil},
 	}
 	for _, c := range cases {
@@ -71,7 +98,9 @@ func TestClassifyState(t *testing.T) {
 		state string
 		want  error
 	}{
-		{"23505", ErrConstraint},
+		{"23505", ErrDuplicateKey},
+		{"23502", ErrConstraint},
+		{"23514", ErrConstraint},
 		{"23503", ErrForeignKey},
 		{"42P01", ErrNoTable},
 		{"40P01", ErrDeadlock},
@@ -89,18 +118,30 @@ func TestClassifyText(t *testing.T) {
 		msg  string
 		want error
 	}{
-		{"UNIQUE constraint failed: t_user.username", ErrConstraint},
-		{"duplicate key value violates unique constraint \"idx\"", ErrConstraint},
-		{"Error 1062: Duplicate entry 'x' for key 'PRIMARY'", ErrConstraint},
+		{"UNIQUE constraint failed: t_user.username", ErrDuplicateKey},
+		{"duplicate key value violates unique constraint \"idx\"", ErrDuplicateKey},
+		{"Error 1062: Duplicate entry 'x' for key 'PRIMARY'", ErrDuplicateKey},
+		{"Violation of UNIQUE KEY constraint 'UQ_t_user'.", ErrDuplicateKey},
+		{"Cannot insert duplicate key row in object 'dbo.t_user' with unique index 'UQ_t_user'.", ErrDuplicateKey},
 		{"FOREIGN KEY constraint failed: t_order.user_id", ErrForeignKey},
 		{"foreign key constraint fails", ErrForeignKey},
+		{"violates foreign key constraint \"fk_order_user\"", ErrForeignKey},
 		{"Error 1452: Cannot add or update a child row", ErrForeignKey},
 		{"no such table: t_user", ErrNoTable},
 		{"Table 'db.t_user' doesn't exist", ErrNoTable},
 		{"relation \"users\" does not exist", ErrNoTable},
+		{"Invalid object name 'dbo.t_user'.", ErrNoTable},
+		{"NOT NULL constraint failed: t_user.username", ErrConstraint},
+		{"null value in column \"username\" violates not-null constraint", ErrConstraint},
+		{"Column 'username' cannot be null", ErrConstraint},
+		{"Cannot insert the value NULL into column 'username'; column does not allow nulls.", ErrConstraint},
+		{"CHECK constraint failed: ck_age", ErrConstraint},
+		{"new row violates check constraint \"ck_age\"", ErrConstraint},
+		{"Check constraint 'ck_age' is violated.", ErrConstraint},
 		{"Deadlock found when trying to get lock", ErrDeadlock},
 		{"deadlock detected", ErrDeadlock},
 		{"database is locked", ErrDeadlock},
+		{"Lock request time out period exceeded.", ErrDeadlock},
 		{"some random failure", nil},
 	}
 	for _, c := range cases {
@@ -117,9 +158,10 @@ func TestClassify_L1_Interface(t *testing.T) {
 		code int
 		want error
 	}{
-		{2067, ErrConstraint},
+		{2067, ErrDuplicateKey},
 		{787, ErrForeignKey},
 		{5, ErrDeadlock},
+		{517, ErrDeadlock},
 		{42, nil},
 	}
 	for _, c := range cases {
@@ -134,10 +176,10 @@ func TestClassify_L1_Interface(t *testing.T) {
 func TestClassify_L2_Reflection_MySQL(t *testing.T) {
 	// go-sql-driver/mysql: *MySQLError has Number int field.
 	cases := []struct {
-		code int
+		code uint16
 		want error
 	}{
-		{1062, ErrConstraint},
+		{1062, ErrDuplicateKey},
 		{1452, ErrForeignKey},
 		{1146, ErrNoTable},
 		{1213, ErrDeadlock},
@@ -152,15 +194,54 @@ func TestClassify_L2_Reflection_MySQL(t *testing.T) {
 	}
 }
 
+// TestClassify_L2_Reflection_SQLServer covers the int32 Number field of
+// *mssql.Error. SQL Server numbers a foreign key conflict and a check
+// conflict alike (547), so 547 stays out of the code table and the message
+// decides — that is what the fall-through to the text layer is for.
+func TestClassify_L2_Reflection_SQLServer(t *testing.T) {
+	cases := []struct {
+		number  int32
+		message string
+		want    error
+	}{
+		{2601, "Cannot insert duplicate key row in object 'dbo.t_user' with unique index 'UQ_t_user'.", ErrDuplicateKey},
+		{2627, "Violation of UNIQUE KEY constraint 'UQ_t_user'.", ErrDuplicateKey},
+		{515, "Cannot insert the value NULL into column 'username'; column does not allow nulls.", ErrConstraint},
+		{208, "Invalid object name 'dbo.t_user'.", ErrNoTable},
+		{1205, "Transaction (Process ID 52) was deadlocked on lock resources.", ErrDeadlock},
+		{547, "The INSERT statement conflicted with the FOREIGN KEY constraint \"fk_order_user\".", ErrForeignKey},
+		{547, "The INSERT statement conflicted with the CHECK constraint \"ck_age\".", ErrConstraint},
+	}
+	for _, c := range cases {
+		err := &fakeMsgsqlErr{Number: c.number, Message: c.message}
+		got := classify(err)
+		if got != c.want {
+			t.Errorf("classify(mssql{%d}) = %v, want %v", c.number, got, c.want)
+		}
+	}
+}
+
 func TestClassify_L2_Reflection_SQLite(t *testing.T) {
 	// mattn/go-sqlite3: *sqlite3.Error has Code and ExtendedCode int fields.
-	err := &fakeSQLiteErr{Code: 19, ExtendedCode: 2067}
-	if got := classify(err); got != ErrConstraint {
-		t.Errorf("classify(sqlite unique) = %v, want ErrConstraint", got)
+	cases := []struct {
+		code, extended int
+		want           error
+	}{
+		{19, 2067, ErrDuplicateKey}, // UNIQUE
+		{19, 1555, ErrDuplicateKey}, // PRIMARYKEY
+		{19, 1299, ErrConstraint},   // NOTNULL
+		{19, 275, ErrConstraint},    // CHECK
+		{19, 787, ErrForeignKey},
+		// Extended result codes switched off: the primary code alone still
+		// classifies, because an unknown ExtendedCode falls through to Code.
+		{19, 0, ErrConstraint},
 	}
-	err = &fakeSQLiteErr{Code: 19, ExtendedCode: 787}
-	if got := classify(err); got != ErrForeignKey {
-		t.Errorf("classify(sqlite fk) = %v, want ErrForeignKey", got)
+	for _, c := range cases {
+		err := &fakeSQLiteErr{Code: c.code, ExtendedCode: c.extended}
+		got := classify(err)
+		if got != c.want {
+			t.Errorf("classify(sqlite{%d,%d}) = %v, want %v", c.code, c.extended, got, c.want)
+		}
 	}
 }
 
@@ -170,7 +251,9 @@ func TestClassify_L2_Reflection_PQ(t *testing.T) {
 		code string
 		want error
 	}{
-		{"23505", ErrConstraint},
+		{"23505", ErrDuplicateKey},
+		{"23502", ErrConstraint},
+		{"23514", ErrConstraint},
 		{"23503", ErrForeignKey},
 		{"42P01", ErrNoTable},
 		{"40P01", ErrDeadlock},
@@ -196,7 +279,10 @@ func TestWrapQuery_SentinelReachable(t *testing.T) {
 		t.Fatal("expected error from ExecErr")
 	}
 
-	// The sentinel is reachable.
+	// The sentinel is reachable, and a duplicate is a constraint too.
+	if !errors.Is(err, ErrDuplicateKey) {
+		t.Errorf("errors.Is(err, ErrDuplicateKey) = false, want true; err = %v", err)
+	}
 	if !errors.Is(err, ErrConstraint) {
 		t.Errorf("errors.Is(err, ErrConstraint) = false, want true; err = %v", err)
 	}
@@ -223,8 +309,8 @@ func TestWrapQuery_ReflectionMySQL(t *testing.T) {
 		t.Fatal("expected error from ExecErr")
 	}
 
-	if !errors.Is(err, ErrConstraint) {
-		t.Errorf("errors.Is(err, ErrConstraint) = false, want true; err = %v", err)
+	if !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, ErrConstraint) {
+		t.Errorf("duplicate-key or constraint sentinel did not match; err = %v", err)
 	}
 
 	// The original MySQL error is still reachable.
@@ -244,8 +330,33 @@ func TestWrapQuery_ReflectionPQ(t *testing.T) {
 		t.Fatal("expected error from ExecErr")
 	}
 
-	if !errors.Is(err, ErrConstraint) {
-		t.Errorf("errors.Is(err, ErrConstraint) = false, want true; err = %v", err)
+	if !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, ErrConstraint) {
+		t.Errorf("duplicate-key or constraint sentinel did not match; err = %v", err)
+	}
+}
+
+// TestWrapQuery_SQLServerDuplicateKey runs a SQL Server duplicate key through
+// a write: Number is int32 there, and the message is the only other clue.
+func TestWrapQuery_SQLServerDuplicateKey(t *testing.T) {
+	db, st := newFakeDB(t)
+	st.ExecErr = &fakeMsgsqlErr{
+		Number:  2601,
+		Message: "Cannot insert duplicate key row in object 'dbo.t_user' with unique index 'UQ_t_user'.",
+	}
+
+	m := MustModel(new(userModel))
+	_, err := m.InsertContext(context.Background(), db, &userModel{ID: "1", Username: "bob"})
+	if err == nil {
+		t.Fatal("expected error from ExecErr")
+	}
+
+	if !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, ErrConstraint) {
+		t.Errorf("duplicate-key or constraint sentinel did not match; err = %v", err)
+	}
+
+	var mssqlErr *fakeMsgsqlErr
+	if !errors.As(err, &mssqlErr) {
+		t.Errorf("errors.As(err, *fakeMsgsqlErr) = false, want true; err = %v", err)
 	}
 }
 
@@ -259,8 +370,8 @@ func TestWrapQuery_TextFallback(t *testing.T) {
 		t.Fatal("expected error from ExecErr")
 	}
 
-	if !errors.Is(err, ErrConstraint) {
-		t.Errorf("errors.Is(err, ErrConstraint) = false, want true; err = %v", err)
+	if !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, ErrConstraint) {
+		t.Errorf("duplicate-key or constraint sentinel did not match; err = %v", err)
 	}
 }
 
@@ -275,8 +386,9 @@ func TestWrapQuery_Unclassified(t *testing.T) {
 	}
 
 	// No sentinel matches for an unclassified error.
-	if errors.Is(err, ErrConstraint) || errors.Is(err, ErrForeignKey) ||
-		errors.Is(err, ErrNoTable) || errors.Is(err, ErrDeadlock) {
+	if errors.Is(err, ErrConstraint) || errors.Is(err, ErrDuplicateKey) ||
+		errors.Is(err, ErrForeignKey) || errors.Is(err, ErrNoTable) ||
+		errors.Is(err, ErrDeadlock) {
 		t.Errorf("an unclassified error matched a sentinel; err = %v", err)
 	}
 
@@ -305,6 +417,12 @@ func TestDbError_Error(t *testing.T) {
 		t.Errorf("Error() = %q, want it to mention the query", got)
 	}
 
+	// With the finer sentinel.
+	e3 := &dbError{sentinel: ErrDuplicateKey, cause: cause, query: query}
+	if got := e3.Error(); !strings.Contains(got, "duplicate key") {
+		t.Errorf("Error() = %q, want it to name the duplicate key", got)
+	}
+
 	// Without sentinel.
 	e2 := &dbError{cause: cause, query: query}
 	got2 := e2.Error()
@@ -325,9 +443,26 @@ func TestDbError_Is(t *testing.T) {
 	if e.Is(ErrForeignKey) {
 		t.Error("Is(ErrForeignKey) = true, want false")
 	}
+	// A plain constraint is not a duplicate key.
+	if e.Is(ErrDuplicateKey) {
+		t.Error("Is(ErrDuplicateKey) = true, want false")
+	}
 	if e.Is(nil) {
 		t.Error("Is(nil) = true, want false")
 	}
+
+	// A duplicate matches its own sentinel and the constraint category.
+	e3 := &dbError{sentinel: ErrDuplicateKey, cause: errors.New("x"), query: "q"}
+	if !e3.Is(ErrDuplicateKey) {
+		t.Error("duplicate Is(ErrDuplicateKey) = false, want true")
+	}
+	if !e3.Is(ErrConstraint) {
+		t.Error("duplicate Is(ErrConstraint) = false, want true")
+	}
+	if e3.Is(ErrDeadlock) {
+		t.Error("duplicate Is(ErrDeadlock) = true, want false")
+	}
+
 	// When sentinel is nil, no target matches.
 	e2 := &dbError{cause: errors.New("x"), query: "q"}
 	if e2.Is(ErrConstraint) {

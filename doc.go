@@ -452,10 +452,11 @@
 //
 // Every driver error returned by a Model method is annotated with the statement
 // that produced it, and — when the driver error can be recognised — with one
-// of four sentinel errors:
+// of five sentinel errors:
 //
-//	ErrConstraint  duplicate key, NOT NULL, CHECK, or primary key conflict
-//	ErrForeignKey the referenced row does not exist
+//	ErrDuplicateKey duplicate key: a unique or primary key conflict
+//	ErrConstraint   NOT NULL, CHECK or another constraint violation
+//	ErrForeignKey  the referenced row does not exist
 //	ErrNoTable     the target table does not exist
 //	ErrDeadlock    deadlock or lock timeout, safe to retry
 //
@@ -463,11 +464,16 @@
 // message text:
 //
 //	if err := UserModel.InsertContext(ctx, db, &u); err != nil {
-//	    if errors.Is(err, dbx.ErrConstraint) {
+//	    if errors.Is(err, dbx.ErrDuplicateKey) {
 //	        return nil // duplicate report, ignore
 //	    }
 //	    return err // alarm
 //	}
+//
+// A duplicate key is a constraint violation like any other, so an error
+// classified as ErrDuplicateKey matches ErrConstraint too. A caller that wants
+// every constraint violation, duplicates included, keeps testing ErrConstraint
+// and needs no change; the finer name only narrows the branch.
 //
 // The original driver error stays reachable in the chain, so errors.As into
 // the driver's own error type still works for finer distinctions:
@@ -479,8 +485,13 @@
 //
 // Classification never imports a driver: it recognises the common drivers
 // through interface methods (Code(), SQLState()), exported fields (Number,
-// Code, ExtendedCode) and message text, in that order. An error that matches
-// none of them is returned without a sentinel, exactly as before.
+// Code, ExtendedCode — whatever their width or signedness) and message text,
+// in that order. A code or state the tables do not recognise is not the end
+// of the road: the next layer still gets its chance, so SQLite reports its
+// primary code 19 when extended result codes are switched off, and SQL Server
+// tells a foreign key from a check conflict by its message (both are 547).
+// An error that matches none of them is returned without a sentinel, exactly
+// as before.
 //
 // ErrNoRows is returned unwrapped by GetContext and the raw helpers, so
 // errors.Is(err, sql.ErrNoRows) keeps working as it always has.

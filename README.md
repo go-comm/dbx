@@ -240,16 +240,19 @@ err := dbx.QueryRowContext(ctx, db.WriteDB(), &u,
 
 | sentinel | 含义 |
 |----------|------|
-| `ErrConstraint` | 唯一键冲突、NOT NULL、CHECK、主键冲突 |
+| `ErrDuplicateKey` | 重复键：唯一键或主键冲突 |
+| `ErrConstraint` | NOT NULL、CHECK 等其它约束冲突 |
 | `ErrForeignKey` | 外键引用的行不存在 |
 | `ErrNoTable` | 目标表不存在 |
 | `ErrDeadlock` | 死锁或锁超时，可重试 |
+
+重复键也是约束冲突：分类为 `ErrDuplicateKey` 的错误同时匹配 `ErrConstraint`。只想放过重复的就测 `ErrDuplicateKey`，想覆盖全部约束冲突的照旧测 `ErrConstraint`，无需改动。
 
 用 `errors.Is` 按类别分支，无需匹配驱动文案：
 
 ```go
 if err := UserModel.InsertContext(ctx, db, &u); err != nil {
-    if errors.Is(err, dbx.ErrConstraint) {
+    if errors.Is(err, dbx.ErrDuplicateKey) {
         return nil // 重复上报，忽略
     }
     return err // 其他错误，报警
@@ -265,7 +268,7 @@ if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
 }
 ```
 
-分类不 import 任何驱动：依次尝试接口方法（`Code()`/`SQLState()`）、导出字段（`Number`/`Code`/`ExtendedCode`）、文本兜底。无法匹配的错误不带 sentinel，行为与旧版一致。
+分类不 import 任何驱动：依次尝试接口方法（`Code()`/`SQLState()`）、导出字段（`Number`/`Code`/`ExtendedCode`，不论 int 宽度）、文本兜底。不认识的码不是终点——下一层还有机会，所以 SQLite 关掉扩展码时只剩主码 19 也能分类，SQL Server 的 547 外键/主键/检查冲突同码时靠文案区分。无法匹配的错误不带 sentinel，行为与旧版一致。
 
 `ErrNoRows` 由 `GetContext` 裸返回，`errors.Is(err, sql.ErrNoRows)` 不受影响。
 
