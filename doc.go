@@ -177,7 +177,7 @@
 //
 //	res, err := UserModel.UpsertContext(ctx, db, dbx.UpsertOpts{}, u)
 //
-// MySQL     INSERT INTO t (…) VALUES (…) ON DUPLICATE KEY UPDATE c=VALUES(c)
+// MySQL     INSERT INTO t (…) VALUES (…) AS new ON DUPLICATE KEY UPDATE c=new.c
 // SQLite    INSERT INTO t (…) VALUES (…) ON CONFLICT (k) DO UPDATE SET c=excluded.c
 // Postgres  INSERT INTO t (…) VALUES (…) ON CONFLICT (k) DO UPDATE SET c=EXCLUDED.c
 //
@@ -190,9 +190,12 @@
 //   - MySQL ignores Conflict entirely: ON DUPLICATE KEY fires on ANY unique
 //     key, so a row colliding on a second unique index updates too.
 //     PostgreSQL and SQLite match only the named conflict target.
-//   - MySQL's VALUES(col) form is deprecated from 8.0.20 (row alias since
-//     8.0.19), but it is the only spelling 5.5 understands and still works
-//     on current servers.
+//   - MySQL's upsert tail uses the row alias form (MySQL 8.0.19+, MariaDB
+//     10.3.3+), so an 8.0.20+ server logs no "VALUES(col) is deprecated"
+//     warning. For a server that cannot parse the alias, use the built-in
+//     DialectMySQLLegacy (or set the MySQLLegacyUpsert feature) — the alias
+//     form is a syntax error before 8.0.19, and VALUES(col) is the only
+//     spelling 5.5 understands.
 //   - PostgreSQL refuses a multi-row statement in which two rows collide on
 //     the same key ("cannot affect row a second time"); MySQL and SQLite
 //     accept it.
@@ -240,7 +243,8 @@
 // (Left/Right), and the placeholder form (Placeholder: ?, $1, @p1). The
 // built-ins are
 //
-//	DialectMySQL     → KindMySQL,     `backtick` quoting, ? placeholders
+//	DialectMySQL     → KindMySQL,     `backtick` quoting, ? placeholders, alias upsert
+//	DialectMySQLLegacy → same shape, but VALUES(col) upsert (5.5–8.0.18)
 //	DialectPostgres  → KindPostgres,  "double-quote" quoting, $1 placeholders
 //	DialectSQLite    → KindSQLite,    `backtick` quoting, ? placeholders
 //	DialectSQLServer → KindSQLServer, [bracket] quoting, @p1 placeholders

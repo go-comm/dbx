@@ -84,7 +84,7 @@ func TestDialectOption(t *testing.T) {
 		t.Errorf("per-model selectQuery() = %q, want %q", got, want)
 	}
 	clause := m.upsertClause([]string{"id"}, []string{"username"})
-	if wantClause := " ON DUPLICATE KEY UPDATE `username`=VALUES(`username`)"; clause != wantClause {
+	if wantClause := " AS new ON DUPLICATE KEY UPDATE `username`=new.`username`"; clause != wantClause {
 		t.Errorf("per-model upsert clause = %q, want %q", clause, wantClause)
 	}
 
@@ -149,13 +149,26 @@ func TestMergeInsertIgnore_SQLServer(t *testing.T) {
 	}
 }
 
-// TestUpsertClause_MySQL: ON DUPLICATE KEY UPDATE, VALUES() form (5.5+).
+// TestUpsertClause_MySQL: AS alias + ON DUPLICATE KEY UPDATE c=alias.c, the
+// row alias form MySQL 8.0.19+ and MariaDB 10.3.3+ take, and the built-in
+// DialectMySQL default that keeps 8.0.20+ from logging a deprecation warning.
 func TestUpsertClause_MySQL(t *testing.T) {
 	m := withDialect(t, DialectMySQL)
 	clause := m.upsertClause([]string{"id"}, []string{"username"})
-	want := " ON DUPLICATE KEY UPDATE `username`=VALUES(`username`)"
+	want := " AS new ON DUPLICATE KEY UPDATE `username`=new.`username`"
 	if clause != want {
 		t.Errorf("mysql upsert clause = %q, want %q", clause, want)
+	}
+}
+
+// TestUpsertClause_MySQLLegacy: the MySQLLegacyUpsert feature restores the
+// VALUES(col) spelling, the only one MySQL 5.5–8.0.18 parses.
+func TestUpsertClause_MySQLLegacy(t *testing.T) {
+	m := withDialect(t, DialectMySQLLegacy)
+	clause := m.upsertClause([]string{"id"}, []string{"username"})
+	want := " ON DUPLICATE KEY UPDATE `username`=VALUES(`username`)"
+	if clause != want {
+		t.Errorf("legacy mysql upsert clause = %q, want %q", clause, want)
 	}
 }
 

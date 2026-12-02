@@ -221,7 +221,8 @@ func (m *Model) countQuery(p *ph, cond string) string {
 // upsertClause returns the dialect-specific "… if the key exists, update
 // instead" tail appended after the VALUES list:
 //
-//	MySQL     ON DUPLICATE KEY UPDATE username=VALUES(username)
+//	MySQL     AS new ON DUPLICATE KEY UPDATE c=new.c   (row alias, 8.0.19+)
+//	MySQL     ON DUPLICATE KEY UPDATE c=VALUES(c)      (legacy, 5.5–8.0.18)
 //	Postgres  ON CONFLICT ("username") DO UPDATE SET username=EXCLUDED.username
 //	SQLite    ON CONFLICT (`username`) DO UPDATE SET username=excluded.username
 //
@@ -229,12 +230,16 @@ func (m *Model) countQuery(p *ph, cond string) string {
 // ignored there. PostgreSQL and SQLite require one, and it must name a unique
 // index that the INSERT provides — usually the primary key.
 //
-// The clause carries no placeholders of its own: VALUES(col), EXCLUDED.col and
-// excluded.col all reference values already bound in the VALUES list, so the
-// argument count stays the same as a plain INSERT.
+// The clause carries no placeholders of its own: VALUES(col), the alias
+// reference, EXCLUDED.col and excluded.col all reference values already bound
+// in the VALUES list, so the argument count stays the same as a plain INSERT.
 //
-// MySQL's VALUES(col) form is deprecated from 8.0.20 (replaced by a row alias,
-// 8.0.19+), but it is the only form 5.5 understands, and it still works on 8.x.
+// The row alias sits between the VALUES list and ON DUPLICATE KEY UPDATE, so
+// it travels in this clause rather than changing insertSQL. MySQL deprecated
+// VALUES(col) from 8.0.20 — it still works, but every upsert logs a warning —
+// while the alias form is a syntax error before 8.0.19, so a config carrying
+// the MySQLLegacyUpsert feature selects the old spelling for servers that
+// cannot parse the alias.
 func (m *Model) upsertClause(conflict, update []string) string {
 	switch m.dialect.Kind {
 	case KindPostgres, KindSQLite:
@@ -248,13 +253,17 @@ func (m *Model) upsertClause(conflict, update []string) string {
 		}
 		return " ON CONFLICT (" + strings.Join(target, ",") + ") DO UPDATE SET " + m.setList(update, src)
 	default: // KindMySQL
-		return " ON DUPLICATE KEY UPDATE " + m.setList(update, "VALUES")
+		if m.dialect.Features&MySQLLegacyUpsert != 0 {
+			return " ON DUPLICATE KEY UPDATE " + m.setList(update, "VALUES")
+		}
+		return " AS new ON DUPLICATE KEY UPDATE " + m.setList(update, "new")
 	}
 }
 
 // setList renders "a=src.a,b=src.b". VALUES(col) is a MySQL function call,
-// EXCLUDED.col / excluded.col a qualified column reference, so the source is
-// rendered as "src(col)" or "src.col" depending on which dialect is in use.
+// while a row alias, EXCLUDED.col and excluded.col are qualified column
+// references, so the source is rendered as "src(col)" only for VALUES and as
+// "src.col" for every other source.
 func (m *Model) setList(update []string, src string) string {
 	set := make([]string, len(update))
 	for i, c := range update {

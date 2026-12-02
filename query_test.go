@@ -481,7 +481,7 @@ func TestUpsertContext_MySQLDefault(t *testing.T) {
 		t.Fatalf("UpsertContext error: %v", err)
 	}
 	// password readonly -> not inserted -> not updated; id is conflict -> not updated
-	want := "INSERT INTO t_user (id,username) VALUES (?,?) ON DUPLICATE KEY UPDATE username=VALUES(username)"
+	want := "INSERT INTO t_user (id,username) VALUES (?,?) AS new ON DUPLICATE KEY UPDATE username=new.username"
 	if st.lastQuery() != want {
 		t.Errorf("query = %q, want %q", st.lastQuery(), want)
 	}
@@ -504,7 +504,7 @@ func TestUpsertContext_MultiRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertContext multi error: %v", err)
 	}
-	want := "INSERT INTO t_user (id,username) VALUES (?,?),(?,?) ON DUPLICATE KEY UPDATE username=VALUES(username)"
+	want := "INSERT INTO t_user (id,username) VALUES (?,?),(?,?) AS new ON DUPLICATE KEY UPDATE username=new.username"
 	if st.lastQuery() != want {
 		t.Errorf("query = %q, want %q", st.lastQuery(), want)
 	}
@@ -564,8 +564,8 @@ func TestUpsertContext_CustomConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertContext custom error: %v", err)
 	}
-	// MySQL default: ON DUPLICATE KEY UPDATE, conflict ignored (MySQL-specific)
-	want := "INSERT INTO users (user_id,display_name,email) VALUES (?,?,?) ON DUPLICATE KEY UPDATE display_name=VALUES(display_name),email=VALUES(email)"
+	// MySQL default: row alias + ON DUPLICATE KEY UPDATE, conflict ignored (MySQL-specific)
+	want := "INSERT INTO users (user_id,display_name,email) VALUES (?,?,?) AS new ON DUPLICATE KEY UPDATE display_name=new.display_name,email=new.email"
 	if st.lastQuery() != want {
 		t.Errorf("query = %q, want %q", st.lastQuery(), want)
 	}
